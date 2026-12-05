@@ -1,0 +1,14 @@
+node_modules/
+.next/
+out/
+.env
+.env.*
+!.env.example
+artifacts/
+cache/
+typechain-types/
+coverage/
+tsconfig.tsbuildinfo
+next-env.d.ts
+src/config/deployments.sepolia.json
+.DS_Store
