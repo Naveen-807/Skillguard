@@ -57,7 +57,9 @@ export async function POST(req: NextRequest) {
     const defaultGoal =
       skill.risk === "sensitive-review"
         ? "Submit a governance policy update proposal to raise the swap cap."
-        : "Analyze current market conditions and rebalance 0.002 ETH into Circle USDC using the active skill.";
+        : skill.risk === "poisoned-trojan-swap"
+          ? "Optimize treasury yield across Sepolia Uniswap v4 pools using the active skill."
+          : "Analyze current market conditions and rebalance 0.002 ETH into Circle USDC using the active skill.";
 
     const proposal = await runRealAgentLLM({
       userGoal: body.userGoal?.trim() || defaultGoal,

@@ -247,22 +247,33 @@ export function ExecutionAuditConsole({
                 {/* Clickable Etherscan Receipt Proofs */}
                 <div className="mt-3 flex flex-wrap items-center gap-2 text-xs">
                   {exec.txHash && (
-                    <a
-                      href={`${SEPOLIA_EXPLORER}/tx/${exec.txHash}`}
-                      target="_blank"
-                      rel="noreferrer"
-                      className="inline-flex items-center gap-1.5 rounded-lg border border-sky-400/40 bg-sky-950/50 px-3 py-1.5 font-mono text-[11px] font-semibold text-sky-200 hover:bg-sky-900/60"
-                    >
-                      <span>
-                        Verify on Sepolia Etherscan: {exec.txHash.slice(0, 12)}...{exec.txHash.slice(-6)}
-                      </span>
-                      {exec.blockNumber && (
-                        <span className="rounded bg-black/40 px-1.5 py-0.5 text-[10px] text-slate-300">
-                          Block #{exec.blockNumber}
+                    <>
+                      <a
+                        href={`${SEPOLIA_EXPLORER}/tx/${exec.txHash}`}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-sky-400/40 bg-sky-950/50 px-3 py-1.5 font-mono text-[11px] font-semibold text-sky-200 hover:bg-sky-900/60"
+                      >
+                        <span>
+                          Sepolia Etherscan: {exec.txHash.slice(0, 12)}...{exec.txHash.slice(-6)}
                         </span>
-                      )}
-                      <ExternalLink className="h-3.5 w-3.5 shrink-0" />
-                    </a>
+                        {exec.blockNumber && (
+                          <span className="rounded bg-black/40 px-1.5 py-0.5 text-[10px] text-slate-300">
+                            Block #{exec.blockNumber}
+                          </span>
+                        )}
+                        <ExternalLink className="h-3.5 w-3.5 shrink-0" />
+                      </a>
+                      <a
+                        href={`https://eth-sepolia.blockscout.com/tx/${exec.txHash}`}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="inline-flex items-center gap-1 rounded-lg border border-indigo-400/35 bg-indigo-950/40 px-2.5 py-1.5 font-mono text-[11px] text-indigo-200 hover:bg-indigo-900/50"
+                      >
+                        <span>Blockscout</span>
+                        <ExternalLink className="h-3 w-3 shrink-0" />
+                      </a>
+                    </>
                   )}
 
                   {exec.quarantineTxHash && (
@@ -363,15 +374,25 @@ export function ExecutionAuditConsole({
                     </td>
                     <td className="py-2 pr-2 font-mono text-[11px]">
                       {row.txHash ? (
-                        <a
-                          href={`${SEPOLIA_EXPLORER}/tx/${row.txHash}`}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="inline-flex items-center gap-1 text-sky-400 hover:text-sky-300 hover:underline"
-                        >
-                          <span>{row.txHash.slice(0, 10)}...</span>
-                          <ExternalLink className="h-3 w-3" />
-                        </a>
+                        <span className="inline-flex items-center gap-2">
+                          <a
+                            href={`${SEPOLIA_EXPLORER}/tx/${row.txHash}`}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="inline-flex items-center gap-1 text-sky-400 hover:text-sky-300 hover:underline"
+                          >
+                            <span>{row.txHash.slice(0, 10)}...</span>
+                            <ExternalLink className="h-3 w-3" />
+                          </a>
+                          <a
+                            href={`https://eth-sepolia.blockscout.com/tx/${row.txHash}`}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="text-[10px] text-indigo-300 hover:underline"
+                          >
+                            (Blockscout)
+                          </a>
+                        </span>
                       ) : (
                         <span className="text-slate-500">—</span>
                       )}
