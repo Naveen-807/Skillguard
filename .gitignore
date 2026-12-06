@@ -13,3 +13,6 @@ next-env.d.ts
 src/config/deployments.sepolia.json
 .DS_Store
 *.mp4
+.vercel
+.env*
+submission-assets/
