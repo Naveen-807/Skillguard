@@ -14,6 +14,7 @@
     "typecheck": "tsc --noEmit",
     "compile": "npx hardhat compile",
     "test:contracts": "npx hardhat test",
+    "bootstrap": "npx tsx scripts/bootstrap-sepolia.ts",
     "deploy:v4": "npx tsx scripts/deploy-uniswap-v4.ts",
     "setup:bloxchain": "npx tsx scripts/setup-bloxchain.ts",
     "setup:ens": "npx tsx scripts/setup-ens-erc8004.ts"
