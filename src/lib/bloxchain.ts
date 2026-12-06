@@ -234,7 +234,7 @@ export async function readBloxchainPolicySnapshot(
   const txMetaByTxId = new Map<string, { txHash: Hex; blockNumber: number }>();
   try {
     const latestBlock = await client.getBlockNumber();
-    const fromBlock = latestBlock > 25_000n ? latestBlock - 25_000n : 0n;
+    const fromBlock = latestBlock > 9_000n ? latestBlock - 9_000n : 0n;
     const factoryLogs = await client.getLogs({
       address: SEPOLIA_PROTOCOL_ADDRESSES.BLOXCHAIN.BasicFactory,
       event: parseAbiItem(
