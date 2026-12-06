@@ -29,9 +29,9 @@ AI agents loading third-party skills (`SKILL.md`, plugins, MCP tools) or scraped
 
 | Integration | Key Files |
 | :--- | :--- |
-| **Uniswap v4 Hook & Adapter** | [`contracts/AgentGuardHook.sol`](contracts/AgentGuardHook.sol), [`contracts/SafeSwapAdapter.sol`](contracts/SafeSwapAdapter.sol), [`scripts/deploy-uniswap-v4.ts`](scripts/deploy-uniswap-v4.ts), [`src/lib/uniswap.ts`](src/lib/uniswap.ts) |
-| **Particle CS Bloxchain** | [`scripts/setup-bloxchain.ts`](scripts/setup-bloxchain.ts), [`src/lib/bloxchain.ts`](src/lib/bloxchain.ts), [`src/app/api/agent/execute/route.ts`](src/app/api/agent/execute/route.ts), [`src/app/api/owner/action/route.ts`](src/app/api/owner/action/route.ts) |
-| **ENSv2 & ERC-8004** | [`scripts/setup-ens-erc8004.ts`](scripts/setup-ens-erc8004.ts), [`src/lib/ens.ts`](src/lib/ens.ts), [`src/components/IdentityPolicyHeader.tsx`](src/components/IdentityPolicyHeader.tsx) |
+| **Uniswap v4 Hook & Adapter** | [`contracts/AgentGuardHook.sol`](contracts/AgentGuardHook.sol), [`contracts/SafeSwapAdapter.sol`](contracts/SafeSwapAdapter.sol), [`scripts/deploy-uniswap-v4.mts`](scripts/deploy-uniswap-v4.mts), [`src/lib/uniswap.ts`](src/lib/uniswap.ts) |
+| **Particle CS Bloxchain** | [`scripts/setup-bloxchain.mts`](scripts/setup-bloxchain.mts), [`src/lib/bloxchain.ts`](src/lib/bloxchain.ts), [`src/app/api/agent/execute/route.ts`](src/app/api/agent/execute/route.ts), [`src/app/api/owner/action/route.ts`](src/app/api/owner/action/route.ts) |
+| **ENSv2 & ERC-8004** | [`scripts/setup-ens-erc8004.mts`](scripts/setup-ens-erc8004.mts), [`src/lib/ens.ts`](src/lib/ens.ts), [`src/components/IdentityPolicyHeader.tsx`](src/components/IdentityPolicyHeader.tsx) |
 | **Real LLM + Prompt Injection** | [`skills/`](skills/), [`src/lib/llm.ts`](src/lib/llm.ts), [`src/app/api/agent/run/route.ts`](src/app/api/agent/run/route.ts), [`src/components/SkillMarketplacePanel.tsx`](src/components/SkillMarketplacePanel.tsx) |
 
 ---

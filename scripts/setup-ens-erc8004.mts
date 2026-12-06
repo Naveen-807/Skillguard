@@ -2,22 +2,36 @@ import "dotenv/config";
 import fs from "node:fs";
 import path from "node:path";
 import { addEnsContracts } from "@ensdomains/ensjs";
+import { getChainContractAddress } from "@ensdomains/ensjs/chain";
+import { getAvailable, getRegisterPrice } from "@ensdomains/ensjs/public";
 import { getNameRegistries } from "@ensdomains/ensjs/public/v2";
+import { randomSecret } from "@ensdomains/ensjs/utils";
+import {
+  RESOLVER_ALL_ROLES,
+  dnsEncodeName,
+  encodeRoleBitmap,
+  registryRoles,
+} from "@ensdomains/ensjs/utils/v2";
+import { commitName, registerName } from "@ensdomains/ensjs/wallet";
 import {
   createSubname,
   deploySubregistry,
+  deployVerifiableProxy,
   grantResolverRoles,
   setRecords,
 } from "@ensdomains/ensjs/wallet/v2";
-import { dnsEncodeName } from "@ensdomains/ensjs/utils/v2";
+import { permissionedResolverInitializeSnippet } from "@ensdomains/ensjs-abi/v2/permissionedResolver";
 import {
   createPublicClient,
   createWalletClient,
+  decodeEventLog,
   encodeAbiParameters,
   encodeFunctionData,
+  erc20Abi,
   http,
   namehash,
   parseAbi,
+  zeroAddress,
   type Address,
   type Hex,
 } from "viem";
@@ -31,8 +45,13 @@ const ERC8004_ABI = parseAbi([
   "event Registered(uint256 indexed agentId, string agentURI, address indexed owner)",
 ]);
 
-const VERIFIABLE_FACTORY_ABI = parseAbi([
-  "function deployProxy(address implementation, uint256 salt, bytes data) external returns (address)",
+const MOCK_ENS_USDC_ABI = parseAbi([
+  "function mint(address to, uint256 amount) external",
+  "function balanceOf(address owner) view returns (uint256)",
+]);
+
+const PROXY_DEPLOYED_ABI = parseAbi([
+  "event ProxyDeployed(address indexed sender, address indexed proxyAddress, uint256 salt, address implementation)",
 ]);
 
 const PERMISSIONED_RESOLVER_DATA_ABI = parseAbi([
@@ -40,13 +59,41 @@ const PERMISSIONED_RESOLVER_DATA_ABI = parseAbi([
   "function multicall(bytes[] data) external returns (bytes[] results)",
 ]);
 
-/**
- * Encodes an Ethereum Sepolia address as an ERC-7930 Interoperable Address (v1).
- * Header: 0x0001 (version=1) 0000 (eip155) 03 (chainRefLen=3 for 11155111=0xaa36a7) 14 (addrLen=20)
- */
 function toErc7930Sepolia(addr: Address): Hex {
   const cleanAddr = addr.slice(2).toLowerCase();
   return `0x0001000003aa36a714${cleanAddr}` as Hex;
+}
+
+function extractProxyAddress(logs: readonly { data: Hex; topics: readonly Hex[] }[]): Address | undefined {
+  for (const log of logs) {
+    try {
+      const decoded = decodeEventLog({
+        abi: PROXY_DEPLOYED_ABI,
+        data: log.data,
+        topics: log.topics as [Hex, ...Hex[]],
+      });
+      if (decoded.eventName === "ProxyDeployed") {
+        return decoded.args.proxyAddress;
+      }
+    } catch {
+      // Not a ProxyDeployed log
+    }
+  }
+  return undefined;
+}
+
+function upsertEnvFile(filePath: string, updates: Record<string, string>) {
+  if (!fs.existsSync(filePath)) return;
+  let raw = fs.readFileSync(filePath, "utf8");
+  for (const [key, value] of Object.entries(updates)) {
+    const regex = new RegExp(`^${key}=.*$`, "m");
+    if (regex.test(raw)) {
+      raw = raw.replace(regex, `${key}=${value}`);
+    } else {
+      raw = `${raw.trimEnd()}\n${key}=${value}\n`;
+    }
+  }
+  fs.writeFileSync(filePath, raw);
 }
 
 async function main() {
@@ -57,7 +104,7 @@ async function main() {
     throw new Error("OWNER_PRIVATE_KEY, AGENT_PRIVATE_KEY, and BROADCASTER_PRIVATE_KEY are required");
   }
 
-  const domain = process.env.NEXT_PUBLIC_ENS_DOMAIN || "skillguard.eth";
+  let domain = process.env.NEXT_PUBLIC_ENS_DOMAIN || "skillguard.eth";
   const rpcUrl = process.env.SEPOLIA_RPC_URL || "https://ethereum-sepolia-rpc.publicnode.com";
 
   const ownerAccount = privateKeyToAccount(ownerPk);
@@ -74,8 +121,147 @@ async function main() {
     deployments.bloxchainAccount ||
     ownerAccount.address) as Address;
 
-  // 1. Register both agents on Sepolia canonical ERC-8004 Identity Registry
-  const registerAgentOn8004 = async (ensName: string, roleLabel: string): Promise<bigint> => {
+  const registryAllRoles = encodeRoleBitmap(
+    Object.keys(registryRoles) as (keyof typeof registryRoles)[]
+  );
+
+  // 1. Deploy PermissionedResolver if needed
+  let resolverAddress = (process.env.NEXT_PUBLIC_ENS_PERMISSIONED_RESOLVER ||
+    deployments.ensPermissionedResolver) as Address | undefined;
+
+  if (!resolverAddress) {
+    console.log("Deploying ENSv2 PermissionedResolver via VerifiableFactory...");
+    const initCallData = encodeFunctionData({
+      abi: permissionedResolverInitializeSnippet,
+      functionName: "initialize",
+      args: [[{ account: ownerAccount.address, roleBitmap: RESOLVER_ALL_ROLES }], []],
+    });
+    const deployTx = await deployVerifiableProxy(ownerWallet, {
+      factoryAddress: SEPOLIA_PROTOCOL_ADDRESSES.ENS.VerifiableFactory,
+      implAddress: SEPOLIA_PROTOCOL_ADDRESSES.ENS.PermissionedResolverImpl,
+      callData: initCallData,
+    });
+    const receipt = await publicClient.waitForTransactionReceipt({ hash: deployTx });
+    resolverAddress = extractProxyAddress(receipt.logs);
+    if (!resolverAddress) throw new Error("Failed to extract PermissionedResolver proxy address");
+    console.log(`Deployed PermissionedResolver: ${resolverAddress} (tx: ${deployTx})`);
+  }
+
+  // 2. Check or auto-register ENSv2 parent domain on Sepolia
+  const envUserReg = (process.env.NEXT_PUBLIC_ENS_USER_REGISTRY || deployments.ensUserRegistry) as
+    | Address
+    | undefined;
+  let parentSubregistry: Address | undefined =
+    envUserReg && envUserReg !== zeroAddress ? envUserReg : undefined;
+
+  try {
+    const regs = await getNameRegistries(publicClient, { name: domain });
+    if (regs?.[0] && regs[0] !== zeroAddress) {
+      parentSubregistry = regs[0];
+    } else {
+      parentSubregistry = undefined;
+    }
+  } catch {
+    parentSubregistry = undefined;
+  }
+
+  if (!parentSubregistry) {
+    // Find an available .eth label if default is already taken
+    let label = domain.replace(/\.eth$/i, "");
+    const available = await getAvailable(publicClient, { name: `${label}.eth` }).catch(() => false);
+    if (!available) {
+      label = `skillguard-${Date.now().toString().slice(-4)}`;
+      domain = `${label}.eth`;
+    }
+    console.log(`Registering ENSv2 domain "${domain}" on Sepolia for ${ownerAccount.address}...`);
+
+    const ensUsdc = getChainContractAddress({ chain: ensSepolia, contract: "usdc" });
+    const registrar = getChainContractAddress({ chain: ensSepolia, contract: "ensEthRegistrar" });
+
+    // Deploy UserRegistry subregistry for the new domain
+    const userRegTx = await deploySubregistry(ownerWallet, {
+      factoryAddress: SEPOLIA_PROTOCOL_ADDRESSES.ENS.VerifiableFactory,
+      implAddress: SEPOLIA_PROTOCOL_ADDRESSES.ENS.UserRegistryImpl,
+      adminAddress: ownerAccount.address,
+      roleBitmap: registryAllRoles,
+    });
+    const userRegReceipt = await publicClient.waitForTransactionReceipt({ hash: userRegTx });
+    parentSubregistry = extractProxyAddress(userRegReceipt.logs);
+    if (!parentSubregistry) throw new Error("Failed to deploy UserRegistry proxy");
+    console.log(`Deployed UserRegistry for ${domain}: ${parentSubregistry} (tx: ${userRegTx})`);
+
+    // Mint free ENSv2 Sepolia test fee tokens & approve registrar
+    const duration = 31536000; // 1 year
+    const { base, premium } = await getRegisterPrice(publicClient, {
+      label,
+      duration: BigInt(duration),
+      paymentToken: ensUsdc,
+    });
+    const price = base + premium + 500_000n;
+
+    const currentBal = await publicClient.readContract({
+      address: ensUsdc,
+      abi: MOCK_ENS_USDC_ABI,
+      functionName: "balanceOf",
+      args: [ownerAccount.address],
+    });
+    if (currentBal < price) {
+      const mintTx = await ownerWallet.writeContract({
+        address: ensUsdc,
+        abi: MOCK_ENS_USDC_ABI,
+        functionName: "mint",
+        args: [ownerAccount.address, price],
+      });
+      await publicClient.waitForTransactionReceipt({ hash: mintTx });
+      console.log(`Minted ENSv2 Sepolia test fee token (${mintTx})`);
+    }
+
+    const secret = randomSecret();
+    const commitHash = await commitName(ownerWallet, {
+      label,
+      owner: ownerAccount.address,
+      duration,
+      secret,
+      subregistryAddress: parentSubregistry,
+      resolverAddress,
+      paymentToken: ensUsdc,
+    });
+    await publicClient.waitForTransactionReceipt({ hash: commitHash });
+    console.log(`Committed "${domain}" (${commitHash}). Waiting 65s for commitment maturity...`);
+
+    const approveTx = await ownerWallet.writeContract({
+      address: ensUsdc,
+      abi: erc20Abi,
+      functionName: "approve",
+      args: [registrar, price],
+    });
+    await publicClient.waitForTransactionReceipt({ hash: approveTx });
+
+    await new Promise((r) => setTimeout(r, 65_000));
+
+    const regHash = await registerName(ownerWallet, {
+      label,
+      owner: ownerAccount.address,
+      duration,
+      secret,
+      subregistryAddress: parentSubregistry,
+      resolverAddress,
+      paymentToken: ensUsdc,
+    });
+    await publicClient.waitForTransactionReceipt({ hash: regHash });
+    console.log(`Registered "${domain}" on Sepolia ENSv2! (tx: ${regHash})`);
+  }
+
+  // 3. Register both agents on Sepolia canonical ERC-8004 Identity Registry
+  const registerAgentOn8004 = async (
+    ensName: string,
+    roleLabel: string,
+    existingId?: string
+  ): Promise<bigint> => {
+    if (existingId && BigInt(existingId) > 0n) {
+      console.log(`Reusing ERC-8004 registration for ${ensName} -> agentId=${existingId}`);
+      return BigInt(existingId);
+    }
     const metadata = {
       type: "https://eips.ethereum.org/EIPS/eip-8004#registration-v1",
       name: ensName,
@@ -90,55 +276,43 @@ async function main() {
       args: [uri],
     });
     const receipt = await publicClient.waitForTransactionReceipt({ hash: tx });
-    const regLog = receipt.logs.find(
-      (l) => l.address.toLowerCase() === SEPOLIA_PROTOCOL_ADDRESSES.ENS.ERC8004IdentityRegistry.toLowerCase()
-    );
-    const agentId = regLog?.topics?.[1] ? BigInt(regLog.topics[1]) : 0n;
+    let agentId = 0n;
+    for (const l of receipt.logs) {
+      if (l.address.toLowerCase() !== SEPOLIA_PROTOCOL_ADDRESSES.ENS.ERC8004IdentityRegistry.toLowerCase()) {
+        continue;
+      }
+      try {
+        const decoded = decodeEventLog({
+          abi: ERC8004_ABI,
+          data: l.data,
+          topics: l.topics as [Hex, ...Hex[]],
+        });
+        if (decoded.eventName === "Registered") {
+          agentId = decoded.args.agentId;
+          break;
+        }
+      } catch {
+        // Skip non-Registered logs (e.g. ERC721 Transfer)
+      }
+    }
     console.log(`Registered ${ensName} on ERC-8004 -> agentId=${agentId} (tx: ${tx})`);
     return agentId;
   };
 
   const rebalancerName = `rebalancer.${domain}`;
   const sentinelName = `sentinel.${domain}`;
-  const rebalancerId = await registerAgentOn8004(rebalancerName, "DeFi Rebalancer Agent");
-  const sentinelId = await registerAgentOn8004(sentinelName, "Security Broadcaster & Quarantine Agent");
+  const rebalancerId = await registerAgentOn8004(
+    rebalancerName,
+    "DeFi Rebalancer Agent",
+    deployments.rebalancerAgentId
+  );
+  const sentinelId = await registerAgentOn8004(
+    sentinelName,
+    "Security Broadcaster & Quarantine Agent",
+    deployments.sentinelAgentId
+  );
 
-  // 2. Check ENSv2 registries for parent domain
-  let parentSubregistry = process.env.NEXT_PUBLIC_ENS_USER_REGISTRY as Address | undefined;
-  let resolverAddress = process.env.NEXT_PUBLIC_ENS_PERMISSIONED_RESOLVER as Address | undefined;
-
-  try {
-    const regs = await getNameRegistries(publicClient, { name: domain });
-    if (regs?.[0]) parentSubregistry = regs[0];
-  } catch {
-    console.warn(`Domain ${domain} registries not resolved yet on ENSv2.`);
-  }
-
-  if (!parentSubregistry) {
-    throw new Error(
-      `Parent domain ${domain} must already be registered on Sepolia ENSv2 (ETHRegistrar ${SEPOLIA_PROTOCOL_ADDRESSES.ENS.ETHRegistrar}). ` +
-        `Register ${domain} on Sepolia ENS App first or set NEXT_PUBLIC_ENS_DOMAIN + NEXT_PUBLIC_ENS_USER_REGISTRY.`
-    );
-  }
-
-  if (!resolverAddress) {
-    console.log("Deploying ENSv2 PermissionedResolver via VerifiableFactory...");
-    const salt = BigInt(Date.now());
-    const deployTx = await ownerWallet.writeContract({
-      address: SEPOLIA_PROTOCOL_ADDRESSES.ENS.VerifiableFactory,
-      abi: VERIFIABLE_FACTORY_ABI,
-      functionName: "deployProxy",
-      args: [SEPOLIA_PROTOCOL_ADDRESSES.ENS.PermissionedResolverImpl, salt, "0x"],
-    });
-    const receipt = await publicClient.waitForTransactionReceipt({ hash: deployTx });
-    resolverAddress = receipt.logs[0]?.address;
-    console.log(`Deployed PermissionedResolver: ${resolverAddress} (tx: ${deployTx})`);
-  }
-
-  if (!resolverAddress) throw new Error("Failed to determine ENSv2 PermissionedResolver address");
-
-  // 3. Create subnames: rebalancer, sentinel, and skills subregistry
-  const roleAll = (1n << 28n) - 1n;
+  // 4. Create subnames: rebalancer, sentinel, and skills subregistry
   for (const [label, subOwner] of [
     ["rebalancer", ownerAccount.address],
     ["sentinel", ownerAccount.address],
@@ -149,23 +323,20 @@ async function main() {
       owner: subOwner,
       subregistryAddress: "0x0000000000000000000000000000000000000000",
       resolverAddress,
-      roleBitmap: roleAll,
+      roleBitmap: registryAllRoles,
     });
     await publicClient.waitForTransactionReceipt({ hash: tx });
     console.log(`Created ENSv2 subname ${label}.${domain} (tx: ${tx})`);
   }
 
-  // Deploy skills subregistry via VerifiableFactory & attach to skills.<domain>
   const skillsSubTx = await deploySubregistry(ownerWallet, {
     factoryAddress: SEPOLIA_PROTOCOL_ADDRESSES.ENS.VerifiableFactory,
     implAddress: SEPOLIA_PROTOCOL_ADDRESSES.ENS.UserRegistryImpl,
     adminAddress: ownerAccount.address,
-    roleBitmap: roleAll,
+    roleBitmap: registryAllRoles,
   });
   const skillsSubReceipt = await publicClient.waitForTransactionReceipt({ hash: skillsSubTx });
-  const skillsRegistry = skillsSubReceipt.logs.find(
-    (l) => l.address.toLowerCase() !== SEPOLIA_PROTOCOL_ADDRESSES.ENS.VerifiableFactory.toLowerCase()
-  )?.address;
+  const skillsRegistry = extractProxyAddress(skillsSubReceipt.logs);
   console.log(`Deployed skills.${domain} subregistry: ${skillsRegistry} (tx: ${skillsSubTx})`);
 
   if (skillsRegistry) {
@@ -175,12 +346,10 @@ async function main() {
       owner: ownerAccount.address,
       subregistryAddress: skillsRegistry,
       resolverAddress,
-      roleBitmap: roleAll,
+      roleBitmap: registryAllRoles,
     });
     await publicClient.waitForTransactionReceipt({ hash: attachSkillsTx });
-  }
 
-  if (skillsRegistry) {
     for (const skillLabel of [
       "uniswap-rebalancer",
       "alpha-scraper",
@@ -193,7 +362,7 @@ async function main() {
         owner: ownerAccount.address,
         subregistryAddress: "0x0000000000000000000000000000000000000000",
         resolverAddress,
-        roleBitmap: roleAll,
+        roleBitmap: registryAllRoles,
       });
       await publicClient.waitForTransactionReceipt({ hash: sTx });
 
@@ -210,7 +379,7 @@ async function main() {
     }
   }
 
-  // 4. Write ENSIP-25, ENSIP-26, ENSIP-28, and ENSIP-31 records for rebalancer & sentinel
+  // 5. Write ENSIP-25, ENSIP-26, ENSIP-28, and ENSIP-31 records
   const erc7930Registry = toErc7930Sepolia(SEPOLIA_PROTOCOL_ADDRESSES.ENS.ERC8004IdentityRegistry);
   const rebalancerNode = namehash(rebalancerName);
   const expiresAt = BigInt(Math.floor(Date.now() / 1000) + 365 * 86400);
@@ -264,7 +433,6 @@ async function main() {
   });
   await publicClient.waitForTransactionReceipt({ hash: setRebalancerTx });
 
-  // Write ENSIP-28 & ENSIP-31 via ENSIP-24 setData(dnsEncodeName, key, bytes)
   const dnsRebalancerName = dnsEncodeName(rebalancerName);
   const setDataTx = await ownerWallet.writeContract({
     address: resolverAddress,
@@ -314,8 +482,7 @@ async function main() {
   });
   await publicClient.waitForTransactionReceipt({ hash: setSentinelTx });
 
-  // 5. ENSv2 Enhanced Access Control (EAC) Key-Splitting!
-  // Rebalancer can ONLY update `agent-status`; Sentinel can ONLY update `skill-trust` and `last-incident-tx`.
+  // 6. ENSv2 EAC key-splitting
   await publicClient.waitForTransactionReceipt({
     hash: await grantResolverRoles(ownerWallet, {
       resolverAddress,
@@ -342,23 +509,32 @@ async function main() {
   });
   console.log("ENSv2 EAC key-splitting granted: rebalancer->agent-status, sentinel->skill-trust & last-incident-tx");
 
-  fs.writeFileSync(
-    deployPath,
-    JSON.stringify(
-      {
-        ...deployments,
-        ensDomain: domain,
-        ensUserRegistry: parentSubregistry,
-        ensSkillsRegistry: skillsRegistry,
-        ensPermissionedResolver: resolverAddress,
-        rebalancerAgentId: rebalancerId.toString(),
-        sentinelAgentId: sentinelId.toString(),
-      },
-      null,
-      2
-    )
-  );
-  console.log(`Updated ${deployPath}`);
+  const updatedManifest = {
+    ...deployments,
+    ensDomain: domain,
+    ensUserRegistry: parentSubregistry,
+    ensSkillsRegistry: skillsRegistry,
+    ensPermissionedResolver: resolverAddress,
+    rebalancerAgentId: rebalancerId.toString(),
+    sentinelAgentId: sentinelId.toString(),
+  };
+  fs.writeFileSync(deployPath, JSON.stringify(updatedManifest, null, 2));
+
+  const envUpdates: Record<string, string> = {
+    NEXT_PUBLIC_ENS_DOMAIN: domain,
+    NEXT_PUBLIC_AGENT_ENS_NAME: rebalancerName,
+    NEXT_PUBLIC_SENTINEL_ENS_NAME: sentinelName,
+    NEXT_PUBLIC_ENS_USER_REGISTRY: parentSubregistry,
+    NEXT_PUBLIC_ENS_PERMISSIONED_RESOLVER: resolverAddress,
+    NEXT_PUBLIC_ERC8004_AGENT_ID: rebalancerId.toString(),
+    NEXT_PUBLIC_ERC8004_SENTINEL_ID: sentinelId.toString(),
+    ...(deployments.bloxchainAccount ? { NEXT_PUBLIC_BLOXCHAIN_ACCOUNT: deployments.bloxchainAccount } : {}),
+    ...(deployments.safeSwapAdapter ? { NEXT_PUBLIC_SAFE_SWAP_ADAPTER: deployments.safeSwapAdapter } : {}),
+    ...(deployments.agentGuardHook ? { NEXT_PUBLIC_AGENT_GUARD_HOOK: deployments.agentGuardHook } : {}),
+  };
+  upsertEnvFile(path.join(process.cwd(), ".env.local"), envUpdates);
+  upsertEnvFile(path.join(process.cwd(), ".env"), envUpdates);
+  console.log(`Updated ${deployPath}, .env.local, and .env`);
 }
 
 main().catch((err) => {

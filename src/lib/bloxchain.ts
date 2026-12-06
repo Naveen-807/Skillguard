@@ -221,9 +221,9 @@ export async function executeAgentProposalOnBloxchain(
       valueWei,
       executionSelector,
       executionParams,
-      350_000n,
+      0n,
       GUARD_CONTROLLER_OPERATION_TYPES.CONTROLLER_OPERATION,
-      { from: agentAccount.address }
+      { from: agentAccount.address, gas: 1_500_000n }
     );
     const receipt = await txRes.wait();
     const outcomes = readInnerOutcomes(receipt, { abi: COMBINED_ERROR_ABI });
@@ -277,7 +277,7 @@ export async function executeAgentProposalOnBloxchain(
       requester: agentAccount.address,
       target: proposal.target,
       value: valueWei,
-      gasLimit: 500_000n,
+      gasLimit: 0n,
       operationType: GUARD_CONTROLLER_OPERATION_TYPES.CONTROLLER_OPERATION,
       executionSelector,
       executionParams,
@@ -294,7 +294,7 @@ export async function executeAgentProposalOnBloxchain(
   try {
     txRes = await guardAsBroadcaster.requestAndApproveExecution(signedMetaTx, {
       from: broadcasterAccount.address,
-      gas: 650_000n,
+      gas: 2_500_000n,
     });
   } catch (err) {
     const explained = explainError(err, { abi: COMBINED_ERROR_ABI });

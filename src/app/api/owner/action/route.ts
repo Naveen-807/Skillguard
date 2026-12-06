@@ -124,6 +124,7 @@ export async function POST(req: NextRequest) {
       );
       const res = await guard.approveTimeLockExecutionWithMetaTx(signed, {
         from: broadcaster.address,
+        gas: 1_500_000n,
       });
       await guard.waitForTransactionAndAssertInner(res);
       return NextResponse.json({ txHash: res.hash });

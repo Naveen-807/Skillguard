@@ -89,16 +89,26 @@ async function main() {
   const ethBal = await publicClient.getBalance({ address: account.address });
   console.log(`Sepolia ETH balance: ${Number(ethBal) / 1e18} ETH`);
 
-  // 1. Deploy SafeSwapAdapter
+  // Load existing manifest so partial runs are idempotent
+  const outPath = path.join(process.cwd(), "src", "config", "deployments.sepolia.json");
+  const existing = fs.existsSync(outPath) ? JSON.parse(fs.readFileSync(outPath, "utf8")) : {};
+
+  // 1. Deploy SafeSwapAdapter (if not already deployed)
   const adapterArtifact = readHardhatArtifact("SafeSwapAdapter");
-  const adapterHash = await walletClient.deployContract({
-    abi: adapterArtifact.abi,
-    bytecode: adapterArtifact.bytecode as Hex,
-    args: [SEPOLIA_PROTOCOL_ADDRESSES.UNISWAP.PoolManager, account.address],
-  });
-  const adapterReceipt = await publicClient.waitForTransactionReceipt({ hash: adapterHash });
-  const safeSwapAdapter = adapterReceipt.contractAddress!;
-  console.log(`SafeSwapAdapter deployed: ${safeSwapAdapter} (tx: ${adapterHash})`);
+  let safeSwapAdapter: Address | undefined = existing.safeSwapAdapter;
+  const adapterCode = safeSwapAdapter ? await publicClient.getCode({ address: safeSwapAdapter }) : undefined;
+  if (!safeSwapAdapter || !adapterCode || adapterCode === "0x") {
+    const adapterHash = await walletClient.deployContract({
+      abi: adapterArtifact.abi,
+      bytecode: adapterArtifact.bytecode as Hex,
+      args: [SEPOLIA_PROTOCOL_ADDRESSES.UNISWAP.PoolManager, account.address],
+    });
+    const adapterReceipt = await publicClient.waitForTransactionReceipt({ hash: adapterHash });
+    safeSwapAdapter = adapterReceipt.contractAddress!;
+    console.log(`SafeSwapAdapter deployed: ${safeSwapAdapter} (tx: ${adapterHash})`);
+  } else {
+    console.log(`Reusing deployed SafeSwapAdapter: ${safeSwapAdapter}`);
+  }
 
   // 2. Mine salt & deploy AgentGuardHook via Sepolia CREATE2 Deterministic Proxy
   const hookArtifact = readHardhatArtifact("AgentGuardHook");
@@ -125,17 +135,27 @@ async function main() {
     console.log("AgentGuardHook already deployed at mined address.");
   }
 
-  // 3. Trust SafeSwapAdapter on AgentGuardHook
-  const trustHash = await walletClient.writeContract({
+  // 3. Trust SafeSwapAdapter on AgentGuardHook (if not already trusted)
+  const alreadyTrusted = await publicClient.readContract({
     address: agentGuardHook,
     abi: hookArtifact.abi,
-    functionName: "setTrustedRouter",
-    args: [safeSwapAdapter, true],
+    functionName: "trustedRouters",
+    args: [safeSwapAdapter],
   });
-  await publicClient.waitForTransactionReceipt({ hash: trustHash });
-  console.log(`Trusted router configured (tx: ${trustHash})`);
+  if (!alreadyTrusted) {
+    const trustHash = await walletClient.writeContract({
+      address: agentGuardHook,
+      abi: hookArtifact.abi,
+      functionName: "setTrustedRouter",
+      args: [safeSwapAdapter, true],
+    });
+    await publicClient.waitForTransactionReceipt({ hash: trustHash });
+    console.log(`Trusted router configured (tx: ${trustHash})`);
+  } else {
+    console.log("SafeSwapAdapter already trusted on AgentGuardHook.");
+  }
 
-  // 4. Initialize ETH / Circle USDC v4 pool
+  // 4. Initialize ETH / Circle USDC v4 pool (if not already initialized)
   const poolKey = {
     currency0: SEPOLIA_TOKENS.ETH.address,
     currency1: SEPOLIA_TOKENS.USDC.address,
@@ -144,60 +164,39 @@ async function main() {
     hooks: agentGuardHook,
   };
 
-  const initHash = await walletClient.writeContract({
-    address: SEPOLIA_PROTOCOL_ADDRESSES.UNISWAP.PoolManager,
-    abi: POOL_MANAGER_ABI,
-    functionName: "initialize",
-    args: [poolKey, SQRT_PRICE_2500_USDC_PER_ETH],
-  });
-  await publicClient.waitForTransactionReceipt({ hash: initHash });
-  console.log(`Uniswap v4 ETH/USDC pool initialized (tx: ${initHash})`);
-
-  // 5. Seed real Sepolia ETH + Circle USDC liquidity if deployer holds USDC
-  const usdcBalance = await publicClient.readContract({
-    address: SEPOLIA_TOKENS.USDC.address,
-    abi: ERC20_ABI,
-    functionName: "balanceOf",
-    args: [account.address],
-  });
-  console.log(`Deployer Circle USDC balance: ${Number(usdcBalance) / 1e6} USDC`);
-
-  if (usdcBalance >= parseUnits("2", 6)) {
-    const approveHash = await walletClient.writeContract({
-      address: SEPOLIA_TOKENS.USDC.address,
-      abi: ERC20_ABI,
-      functionName: "approve",
-      args: [SEPOLIA_PROTOCOL_ADDRESSES.UNISWAP.PoolModifyLiquidityTest, parseUnits("100", 6)],
-    });
-    await publicClient.waitForTransactionReceipt({ hash: approveHash });
-
-    const liqHash = await walletClient.writeContract({
-      address: SEPOLIA_PROTOCOL_ADDRESSES.UNISWAP.PoolModifyLiquidityTest,
-      abi: MODIFY_LIQUIDITY_ABI,
-      functionName: "modifyLiquidity",
-      args: [
-        poolKey,
-        {
-          tickLower: -210000,
-          tickUpper: -186000,
-          liquidityDelta: 2_000_000_000_000n,
-          salt: pad("0x00", { size: 32 }),
-        },
-        "0x",
+  const { encodeAbiParameters } = await import("viem");
+  const poolId = keccak256(
+    encodeAbiParameters(
+      [
+        { type: "address" },
+        { type: "address" },
+        { type: "uint24" },
+        { type: "int24" },
+        { type: "address" },
       ],
-      value: parseEther("0.015"),
+      [poolKey.currency0, poolKey.currency1, poolKey.fee, poolKey.tickSpacing, poolKey.hooks]
+    )
+  );
+  const slot0 = await publicClient.readContract({
+    address: SEPOLIA_PROTOCOL_ADDRESSES.UNISWAP.StateView,
+    abi: STATE_VIEW_ABI,
+    functionName: "getSlot0",
+    args: [poolId],
+  });
+  if (slot0[0] === 0n) {
+    const initHash = await walletClient.writeContract({
+      address: SEPOLIA_PROTOCOL_ADDRESSES.UNISWAP.PoolManager,
+      abi: POOL_MANAGER_ABI,
+      functionName: "initialize",
+      args: [poolKey, SQRT_PRICE_2500_USDC_PER_ETH],
     });
-    await publicClient.waitForTransactionReceipt({ hash: liqHash });
-    console.log(`Seeded real Sepolia ETH/USDC liquidity (tx: ${liqHash})`);
+    await publicClient.waitForTransactionReceipt({ hash: initHash });
+    console.log(`Uniswap v4 ETH/USDC pool initialized (tx: ${initHash})`);
   } else {
-    console.warn(
-      "Skipping liquidity seed: deployer has < 2 Circle Sepolia USDC. Claim free USDC at https://faucet.circle.com and re-run."
-    );
+    console.log(`Uniswap v4 ETH/USDC pool already initialized (sqrtPriceX96: ${slot0[0]})`);
   }
 
-  // Save deployment manifest
-  const outPath = path.join(process.cwd(), "src", "config", "deployments.sepolia.json");
-  const existing = fs.existsSync(outPath) ? JSON.parse(fs.readFileSync(outPath, "utf8")) : {};
+  // Persist manifest right after pool initialization so addresses are never lost
   fs.writeFileSync(
     outPath,
     JSON.stringify(
@@ -214,6 +213,70 @@ async function main() {
     )
   );
   console.log(`Saved deployment addresses to ${outPath}`);
+
+  // 5. Seed real Sepolia ETH + Circle USDC liquidity if deployer holds USDC
+  const usdcBalance = await publicClient.readContract({
+    address: SEPOLIA_TOKENS.USDC.address,
+    abi: ERC20_ABI,
+    functionName: "balanceOf",
+    args: [account.address],
+  });
+  console.log(`Deployer Circle USDC balance: ${Number(usdcBalance) / 1e6} USDC`);
+
+  if (usdcBalance >= parseUnits("5", 6)) {
+    const currentAllowance = await publicClient.readContract({
+      address: SEPOLIA_TOKENS.USDC.address,
+      abi: ERC20_ABI,
+      functionName: "allowance",
+      args: [account.address, SEPOLIA_PROTOCOL_ADDRESSES.UNISWAP.PoolModifyLiquidityTest],
+    });
+    if (currentAllowance < parseUnits("50", 6)) {
+      const approveHash = await walletClient.writeContract({
+        address: SEPOLIA_TOKENS.USDC.address,
+        abi: ERC20_ABI,
+        functionName: "approve",
+        args: [SEPOLIA_PROTOCOL_ADDRESSES.UNISWAP.PoolModifyLiquidityTest, parseUnits("100", 6)],
+      });
+      await publicClient.waitForTransactionReceipt({ hash: approveHash });
+      console.log(`Approved PoolModifyLiquidityTest for USDC (tx: ${approveHash})`);
+      // Wait for load-balanced RPC state propagation before modifyLiquidity simulation
+      for (let i = 0; i < 10; i++) {
+        const syncedAllowance = await publicClient.readContract({
+          address: SEPOLIA_TOKENS.USDC.address,
+          abi: ERC20_ABI,
+          functionName: "allowance",
+          args: [account.address, SEPOLIA_PROTOCOL_ADDRESSES.UNISWAP.PoolModifyLiquidityTest],
+        });
+        if (syncedAllowance >= parseUnits("50", 6)) break;
+        await new Promise((r) => setTimeout(r, 1500));
+      }
+    }
+
+    // L = 400_000_000_000 consumes ~0.0036 ETH + ~9 USDC, leaving ~11 USDC on deployer
+    const liqHash = await walletClient.writeContract({
+      address: SEPOLIA_PROTOCOL_ADDRESSES.UNISWAP.PoolModifyLiquidityTest,
+      abi: MODIFY_LIQUIDITY_ABI,
+      functionName: "modifyLiquidity",
+      args: [
+        poolKey,
+        {
+          tickLower: -210000,
+          tickUpper: -186000,
+          liquidityDelta: 400_000_000_000n,
+          salt: pad("0x00", { size: 32 }),
+        },
+        "0x",
+      ],
+      value: parseEther("0.006"),
+      gas: 500_000n,
+    });
+    await publicClient.waitForTransactionReceipt({ hash: liqHash });
+    console.log(`Seeded real Sepolia ETH/USDC liquidity (tx: ${liqHash})`);
+  } else {
+    console.warn(
+      "Skipping liquidity seed: deployer has < 5 Circle Sepolia USDC. Claim free USDC at https://faucet.circle.com and re-run."
+    );
+  }
 }
 
 main().catch((err) => {
