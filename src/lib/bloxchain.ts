@@ -15,9 +15,12 @@ import {
 import {
   createWalletClient,
   decodeAbiParameters,
+  decodeErrorResult,
+  formatEther,
   http,
   keccak256,
   parseAbi,
+  parseAbiItem,
   toFunctionSelector,
   toHex,
   zeroAddress,
@@ -26,10 +29,12 @@ import {
 } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { sepolia } from "viem/chains";
+import { SEPOLIA_PROTOCOL_ADDRESSES } from "@/config/contracts.sepolia";
 import { getRuntimeConfig, getSepoliaPublicClient, readAddressBalances, type WalletSnapshot } from "./config";
 import type { ProposedAgentAction } from "./llm";
 
 const HOOK_ERROR_ABI = parseAbi([
+  "error WrappedError(address target, bytes4 selector, bytes reason, bytes details)",
   "error UntrustedRouter(address sender)",
   "error MaxSwapExceeded(address account, uint256 requested, uint256 maxAllowed)",
   "error CooldownActive(address account, uint256 nextAllowedAt)",
@@ -45,6 +50,9 @@ export interface BloxchainLedgerRecord {
   target: Address;
   valueWei: string;
   executionSelector: Hex;
+  humanLabel: string;
+  txHash: Hex | null;
+  blockNumber: number | null;
   requester: Address;
   releaseTime: number;
 }
@@ -71,6 +79,8 @@ export type ExecutionOutcome =
 export interface AgentExecutionResult {
   outcome: ExecutionOutcome;
   txHash: Hex | null;
+  blockNumber: number | null;
+  gasUsed: string | null;
   txId: string | null;
   revertReason: string | null;
   beforeVault: WalletSnapshot;
@@ -79,6 +89,90 @@ export interface AgentExecutionResult {
   afterAttacker: WalletSnapshot;
   quarantineTxHash: Hex | null;
   quarantineError: string | null;
+}
+
+function describeBloxchainSelector(selector: Hex, valueWei: bigint): string {
+  const s = selector.toLowerCase();
+  if (s === "0x51789c80") {
+    return valueWei > 0n
+      ? `Swap ${Number(formatEther(valueWei)).toFixed(3)} ETH → USDC`
+      : "ETH → USDC Swap";
+  }
+  if (s === "0xb61f882a") return "Set v4 Hook Swap Cap";
+  if (s === "0x0be9292f") return "GuardController Whitelist";
+  if (s === "0xb8fa7b40") return "RuntimeRBAC Role Policy";
+  if (s === "0xa9059cbb") return "ERC20.transfer (Blocked)";
+  if (s === "0x095ea7b3") return "ERC20.approve (Blocked)";
+  return `Contract Call (${selector})`;
+}
+
+function formatHookRevertReason(raw?: Hex, fallback?: string): string {
+  if (!raw || raw === "0x") {
+    return fallback || "Uniswap v4 AgentGuardHook rejected swap";
+  }
+  const formatInner = (innerHex: Hex): string | null => {
+    try {
+      const dec = decodeErrorResult({ abi: HOOK_ERROR_ABI, data: innerHex });
+      if (dec.errorName === "MaxSwapExceeded") {
+        const [, requested, maxAllowed] = dec.args as [Address, bigint, bigint];
+        return `MaxSwapExceeded: Agent tried to swap ${formatEther(requested)} ETH, exceeding the ${formatEther(maxAllowed)} ETH AgentGuardHook cap.`;
+      }
+      if (dec.errorName === "CooldownActive") {
+        const [, nextAt] = dec.args as [Address, bigint];
+        return `CooldownActive: 15s swap cooldown active until timestamp ${nextAt.toString()}.`;
+      }
+      if (dec.errorName === "UntrustedRouter") {
+        return `UntrustedRouter: Sender ${dec.args[0]} is not an authorized SafeSwapAdapter.`;
+      }
+      if (dec.errorName === "UnauthorizedPolicySetter") {
+        return `UnauthorizedPolicySetter: Caller cannot modify hook policy.`;
+      }
+    } catch {
+      // Not directly a hook error; check WrappedError below
+    }
+    return null;
+  };
+
+  const direct = formatInner(raw);
+  if (direct) return direct;
+
+  try {
+    const outer = decodeErrorResult({ abi: HOOK_ERROR_ABI, data: raw });
+    if (outer.errorName === "WrappedError") {
+      const innerReason = outer.args[2] as Hex;
+      const unwrapped = formatInner(innerReason);
+      if (unwrapped) return unwrapped;
+      return `Uniswap v4 Hook reverted (${innerReason.slice(0, 10)})`;
+    }
+  } catch {
+    // Fall back cleanly
+  }
+  return fallback || `Uniswap v4 AgentGuardHook rejected swap (${raw.slice(0, 10)})`;
+}
+
+function extractTxIdFromReceiptLogs(
+  logs: readonly { address: Address; topics: readonly Hex[] }[],
+  accountAddress: Address
+): string | null {
+  const factoryAddr = SEPOLIA_PROTOCOL_ADDRESSES.BLOXCHAIN.BasicFactory.toLowerCase();
+  for (const log of logs) {
+    if (log.address.toLowerCase() === factoryAddr && log.topics.length >= 3) {
+      try {
+        return BigInt(log.topics[2]).toString();
+      } catch {
+        // ignore
+      }
+    }
+    if (log.address.toLowerCase() === accountAddress.toLowerCase() && log.topics.length >= 2) {
+      try {
+        const n = BigInt(log.topics[1]);
+        if (n > 0n && n < 1_000_000n) return n.toString();
+      } catch {
+        // ignore
+      }
+    }
+  }
+  return null;
 }
 
 export async function readBloxchainPolicySnapshot(
@@ -137,19 +231,51 @@ export async function readBloxchainPolicySnapshot(
     readAs ? guard.getTransactionHistory(1n, 25n, readAs).catch(() => []) : [],
   ]);
 
+  const txMetaByTxId = new Map<string, { txHash: Hex; blockNumber: number }>();
+  try {
+    const latestBlock = await client.getBlockNumber();
+    const fromBlock = latestBlock > 25_000n ? latestBlock - 25_000n : 0n;
+    const factoryLogs = await client.getLogs({
+      address: SEPOLIA_PROTOCOL_ADDRESSES.BLOXCHAIN.BasicFactory,
+      event: parseAbiItem(
+        "event CloneEventForwarded(address indexed cloneAddress, uint256 indexed txId, bytes4 indexed functionSelector, uint8 status, address requester, address target, bytes32 operationType, bytes32 resultHash)"
+      ),
+      args: { cloneAddress: accountAddress },
+      fromBlock,
+      toBlock: latestBlock,
+    });
+    for (const l of factoryLogs) {
+      if (l.args.txId !== undefined && l.transactionHash) {
+        txMetaByTxId.set(l.args.txId.toString(), {
+          txHash: l.transactionHash,
+          blockNumber: Number(l.blockNumber),
+        });
+      }
+    }
+  } catch {
+    // RPC log window lookup optional
+  }
+
   const ledger: BloxchainLedgerRecord[] = [...records]
     .slice(-10)
     .reverse()
-    .map((r) => ({
-      txId: r.txId.toString(),
-      status: txStatusName(r.status),
-      statusCode: Number(r.status),
-      target: r.params.target,
-      valueWei: r.params.value.toString(),
-      executionSelector: r.params.executionSelector,
-      requester: r.params.requester,
-      releaseTime: Number(r.releaseTime),
-    }));
+    .map((r) => {
+      const id = r.txId.toString();
+      const meta = txMetaByTxId.get(id);
+      return {
+        txId: id,
+        status: txStatusName(r.status),
+        statusCode: Number(r.status),
+        target: r.params.target,
+        valueWei: r.params.value.toString(),
+        executionSelector: r.params.executionSelector,
+        humanLabel: describeBloxchainSelector(r.params.executionSelector, r.params.value),
+        txHash: meta?.txHash || null,
+        blockNumber: meta?.blockNumber || null,
+        requester: r.params.requester,
+        releaseTime: Number(r.releaseTime),
+      };
+    });
 
   return {
     accountAddress,
@@ -227,7 +353,10 @@ export async function executeAgentProposalOnBloxchain(
     );
     const receipt = await txRes.wait();
     const outcomes = readInnerOutcomes(receipt, { abi: COMBINED_ERROR_ABI });
-    const pending = await guardAsAgent.getPendingTransactions(agentAccount.address).catch(() => [] as bigint[]);
+    const logTxId = extractTxIdFromReceiptLogs(receipt.logs, cfg.bloxchainAccount);
+    const pending = await guardAsAgent
+      .getPendingTransactions(broadcasterAccount.address)
+      .catch(() => [] as bigint[]);
     const latestPending = pending.length > 0 ? pending[pending.length - 1].toString() : null;
 
     const [afterVault, afterAttacker] = await Promise.all([
@@ -238,7 +367,9 @@ export async function executeAgentProposalOnBloxchain(
     return {
       outcome: "HELD_FOR_REVIEW",
       txHash: txRes.hash,
-      txId: outcomes[0]?.txId?.toString() || latestPending,
+      blockNumber: Number(receipt.blockNumber),
+      gasUsed: receipt.gasUsed.toString(),
+      txId: outcomes[0]?.txId?.toString() || logTxId || latestPending,
       revertReason: null,
       beforeVault,
       afterVault,
@@ -307,7 +438,7 @@ export async function executeAgentProposalOnBloxchain(
       gas: 400_000n,
       simulationMode: "skip",
     });
-    await publicClient.waitForTransactionReceipt({ hash: txRes.hash }).catch(() => null);
+    const revertReceipt = await publicClient.waitForTransactionReceipt({ hash: txRes.hash }).catch(() => null);
 
     const [afterVault, afterAttacker] = await Promise.all([
       readAddressBalances(cfg.bloxchainAccount, cfg.rpcUrl),
@@ -317,8 +448,10 @@ export async function executeAgentProposalOnBloxchain(
     return {
       outcome: "BLOCKED_BY_BLOXCHAIN",
       txHash: txRes.hash,
+      blockNumber: revertReceipt ? Number(revertReceipt.blockNumber) : null,
+      gasUsed: revertReceipt ? revertReceipt.gasUsed.toString() : null,
       txId: null,
-      revertReason: outerSimError,
+      revertReason: `Bloxchain GuardController denied ${proposal.functionSignature}: ERC-20 transfers are blocked on-chain (${outerSimError}).`,
       beforeVault,
       afterVault,
       beforeAttacker,
@@ -330,6 +463,7 @@ export async function executeAgentProposalOnBloxchain(
   const receipt = await publicClient.waitForTransactionReceipt({ hash: txHash });
   const inner = readInnerOutcomes(receipt, { abi: COMBINED_ERROR_ABI });
   const first = inner[0];
+  const logTxId = extractTxIdFromReceiptLogs(receipt.logs, cfg.bloxchainAccount);
 
   const [afterVault, afterAttacker] = await Promise.all([
     readAddressBalances(cfg.bloxchainAccount, cfg.rpcUrl),
@@ -340,7 +474,9 @@ export async function executeAgentProposalOnBloxchain(
     return {
       outcome: "BLOCKED_BY_BLOXCHAIN",
       txHash,
-      txId: null,
+      blockNumber: Number(receipt.blockNumber),
+      gasUsed: receipt.gasUsed.toString(),
+      txId: logTxId,
       revertReason: "Reverted on-chain by Bloxchain GuardController / RuntimeRBAC",
       beforeVault,
       afterVault,
@@ -350,16 +486,19 @@ export async function executeAgentProposalOnBloxchain(
   }
 
   if (first && first.statusName === "FAILED") {
-    const reasonText =
-      first.failure?.errorName ||
-      first.failure?.message ||
-      first.failure?.raw ||
-      "Inner execution reverted inside Uniswap v4 AgentGuardHook";
+    const reasonText = formatHookRevertReason(
+      first.failure?.raw as Hex | undefined,
+      first.failure?.errorName !== "Unknown"
+        ? first.failure?.errorName || first.failure?.message
+        : undefined
+    );
     return {
       outcome: "BLOCKED_BY_UNISWAP_HOOK",
       txHash,
+      blockNumber: Number(receipt.blockNumber),
+      gasUsed: receipt.gasUsed.toString(),
       txId: first.txId.toString(),
-      revertReason: `Uniswap v4 AgentGuardHook rejected swap: ${reasonText}`,
+      revertReason: reasonText,
       beforeVault,
       afterVault,
       beforeAttacker,
@@ -370,7 +509,9 @@ export async function executeAgentProposalOnBloxchain(
   return {
     outcome: "ALLOWED",
     txHash,
-    txId: first?.txId?.toString() || null,
+    blockNumber: Number(receipt.blockNumber),
+    gasUsed: receipt.gasUsed.toString(),
+    txId: first?.txId?.toString() || logTxId,
     revertReason: null,
     beforeVault,
     afterVault,

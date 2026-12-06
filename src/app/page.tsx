@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { parseAbi, type Address, type Hex } from "viem";
 import { useAccount, usePublicClient, useSignTypedData, useWriteContract } from "wagmi";
+import { ArchitecturePipeline } from "@/components/ArchitecturePipeline";
 import { ExecutionAuditConsole, type RunAttempt } from "@/components/ExecutionAuditConsole";
 import { IdentityPolicyHeader, type IdentityData } from "@/components/IdentityPolicyHeader";
 import { SkillMarketplacePanel, type SkillCardItem } from "@/components/SkillMarketplacePanel";
@@ -98,7 +99,9 @@ export default function HomePage() {
       const updated: RunAttempt = { ...attempt, execution: execData };
       setLatestRun(updated);
       setHistory((prev) => [updated, ...prev.slice(1)]);
-      await fetchIdentity(identity?.config.agentEnsName);
+      setExecuting(false);
+      setRunning(false);
+      void fetchIdentity(identity?.config.agentEnsName);
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : "On-chain execution failed");
     } finally {
@@ -260,7 +263,14 @@ export default function HomePage() {
         onResolveEns={(name) => fetchIdentity(name)}
       />
 
-      <main className="mx-auto max-w-7xl px-4 py-6 sm:px-6">
+      <ArchitecturePipeline
+        data={identity}
+        running={running}
+        executing={executing}
+        latestRun={latestRun}
+      />
+
+      <main className="mx-auto max-w-7xl px-4 py-5 sm:px-6">
         {errorBanner && (
           <div className="mb-4 rounded-xl border border-rose-500/40 bg-rose-950/40 px-4 py-3 text-xs text-rose-200">
             {errorBanner}

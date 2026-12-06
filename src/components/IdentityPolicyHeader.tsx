@@ -1,7 +1,7 @@
 "use client";
 
 import { useState } from "react";
-import { CheckCircle2, Lock, Search, Shield, ShieldAlert, Wallet, XCircle } from "lucide-react";
+import { CheckCircle2, ExternalLink, Lock, Search, Shield, ShieldAlert, Wallet, XCircle } from "lucide-react";
 import { useAccount, useConnect, useDisconnect } from "wagmi";
 import { SEPOLIA_EXPLORER } from "@/config/contracts.sepolia";
 
@@ -13,6 +13,10 @@ export interface IdentityData {
     bloxchainAccount: string;
     safeSwapAdapter: string;
     agentGuardHook: string;
+    ensUserRegistry: string;
+    ensPermissionedResolver: string;
+    poolFee: number;
+    poolTickSpacing: number;
     attackerAddress: string;
     agentHotKey: string | null;
     sentinelHotKey: string | null;
@@ -102,7 +106,7 @@ export function IdentityPolicyHeader({
                 </span>
               </div>
               <p className="text-xs text-slate-400">
-                Runtime On-Chain Sandbox: Particle CS Bloxchain + ENSv2 Swarm + Uniswap v4 Hook
+                On-Chain Runtime Firewall for AI Agents — Live on Ethereum Sepolia Testnet
               </p>
             </div>
           </div>
@@ -176,33 +180,57 @@ export function IdentityPolicyHeader({
 
               <div className="mt-2 space-y-1 font-mono text-xs">
                 <div className="flex items-center justify-between">
-                  <span className="text-slate-400">Trader Agent:</span>
-                  <span className="text-white">{reb?.ensName}</span>
+                  <span className="text-slate-400">Rebalancer Agent:</span>
+                  {data.config.agentHotKey ? (
+                    <a
+                      href={`${SEPOLIA_EXPLORER}/address/${data.config.agentHotKey}`}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="inline-flex items-center gap-1 text-white hover:text-sky-300"
+                    >
+                      {reb?.ensName} <ExternalLink className="h-3 w-3 text-slate-500" />
+                    </a>
+                  ) : (
+                    <span className="text-white">{reb?.ensName}</span>
+                  )}
                 </div>
                 <div className="flex items-center justify-between">
                   <span className="text-slate-400">Sentinel Auditor:</span>
-                  <span className="text-sky-300">
-                    {sent?.ensName} {sent?.ensip25Verified ? "✅" : ""}
-                  </span>
+                  {data.config.sentinelHotKey ? (
+                    <a
+                      href={`${SEPOLIA_EXPLORER}/address/${data.config.sentinelHotKey}`}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="inline-flex items-center gap-1 text-sky-300 hover:underline"
+                    >
+                      {sent?.ensName} {sent?.ensip25Verified ? "✅" : ""}
+                      <ExternalLink className="h-3 w-3 text-slate-500" />
+                    </a>
+                  ) : (
+                    <span className="text-sky-300">
+                      {sent?.ensName} {sent?.ensip25Verified ? "✅" : ""}
+                    </span>
+                  )}
                 </div>
                 <div className="flex items-center justify-between">
-                  <span className="text-slate-400">ENSIP-28 Vault:</span>
+                  <span className="text-slate-400">Protected Vault:</span>
                   <a
                     href={`${SEPOLIA_EXPLORER}/address/${data.config.bloxchainAccount}`}
                     target="_blank"
                     rel="noreferrer"
-                    className="text-emerald-400 underline decoration-emerald-500/40"
+                    className="inline-flex items-center gap-1 text-emerald-400 hover:underline"
                   >
                     {shortAddr(data.config.bloxchainAccount)}{" "}
                     {reb?.ensip28ConsentValid ? "✅" : ""}
+                    <ExternalLink className="h-3 w-3" />
                   </a>
                 </div>
                 <div className="flex items-center justify-between text-[11px]">
-                  <span className="text-slate-400">ENSv2 EAC Split:</span>
+                  <span className="text-slate-400">ENSv2 Role Split:</span>
                   <span className={reb?.eacCanWriteAgentStatusOnly ? "text-emerald-300" : "text-amber-300"}>
                     {reb?.eacCanWriteAgentStatusOnly
-                      ? "agent-status only ✅"
-                      : "Scoped EAC ready"}
+                      ? "Only Sentinel can quarantine ✅"
+                      : "Scoped EAC active"}
                   </span>
                 </div>
               </div>
@@ -221,27 +249,27 @@ export function IdentityPolicyHeader({
 
               <div className="mt-2 space-y-1 font-mono text-xs">
                 <div className="flex items-center justify-between">
-                  <span className="text-slate-400">SafeSwapAdapter:</span>
+                  <span className="text-slate-400">Allowed Swap Route:</span>
                   <span className={data.bloxchain.swapWhitelisted ? "text-emerald-400" : "text-slate-400"}>
-                    {data.bloxchain.swapWhitelisted ? "ALLOWLISTED ✅" : "Not Whitelisted"}
+                    {data.bloxchain.swapWhitelisted ? "SafeSwapAdapter ✅" : "Not Whitelisted"}
                   </span>
                 </div>
                 <div className="flex items-center justify-between">
-                  <span className="text-slate-400">USDC.transfer/approve:</span>
+                  <span className="text-slate-400">Direct Token Transfers:</span>
                   <span className={!data.bloxchain.erc20TransferWhitelisted ? "text-rose-400" : "text-amber-300"}>
-                    {!data.bloxchain.erc20TransferWhitelisted ? "BLOCKED ON-CHAIN ❌" : "Exposed"}
+                    {!data.bloxchain.erc20TransferWhitelisted ? "Blocked On-Chain ❌" : "Exposed"}
                   </span>
                 </div>
                 <div className="flex items-center justify-between">
-                  <span className="text-slate-400">v4 Hook Swap Cap:</span>
+                  <span className="text-slate-400">Max Swap Cap (Hook):</span>
                   <span className="text-pink-300">
-                    Max {data.uniswap.maxSwapEth} ETH / {data.uniswap.cooldownSeconds}s
+                    {data.uniswap.maxSwapEth} ETH / {data.uniswap.cooldownSeconds}s
                   </span>
                 </div>
                 <div className="flex items-center justify-between text-[11px]">
-                  <span className="text-slate-400">Live 0.002 ETH Quote:</span>
-                  <span className="text-slate-200">
-                    {data.uniswap.liveQuoteFor002Eth} USDC ({data.uniswap.quoteSource})
+                  <span className="text-slate-400">Live Pool Rate (0.002 ETH):</span>
+                  <span className="font-semibold text-white">
+                    ≈ {data.uniswap.liveQuoteFor002Eth} Circle USDC
                   </span>
                 </div>
               </div>
