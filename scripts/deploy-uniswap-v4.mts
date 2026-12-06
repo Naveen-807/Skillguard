@@ -25,10 +25,10 @@ import { SEPOLIA_TOKENS } from "../src/config/tokens.sepolia";
 const BEFORE_SWAP_FLAG = 0x0080n;
 const ALL_HOOK_MASK = 0x3fffn;
 
-// Pool initialized near ~2,500 USDC per ETH: sqrt((2500 * 1e6) / 1e18) * 2^96
-const SQRT_PRICE_2500_USDC_PER_ETH = 3961408125713216879677197517n;
-const POOL_FEE = 3000;
-const TICK_SPACING = 60;
+// Pool initialized near ~2,500 USDC per ETH: sqrt((2500 * 1e6) / 1e18) * 2^96 (tick ~ -198080)
+const SQRT_PRICE_2500_USDC_PER_ETH = 3961408125713216879677197n;
+const POOL_FEE = 500;
+const TICK_SPACING = 10;
 
 const POOL_MANAGER_ABI = parseAbi([
   "function initialize((address currency0,address currency1,uint24 fee,int24 tickSpacing,address hooks) key, uint160 sqrtPriceX96) external returns (int24 tick)",
@@ -252,7 +252,7 @@ async function main() {
       }
     }
 
-    // L = 400_000_000_000 consumes ~0.0036 ETH + ~9 USDC, leaving ~11 USDC on deployer
+    // L = 400_000_000_000 over [-220000, -176000] consumes ~0.00534 ETH + ~13.32 USDC
     const liqHash = await walletClient.writeContract({
       address: SEPOLIA_PROTOCOL_ADDRESSES.UNISWAP.PoolModifyLiquidityTest,
       abi: MODIFY_LIQUIDITY_ABI,
@@ -260,17 +260,20 @@ async function main() {
       args: [
         poolKey,
         {
-          tickLower: -210000,
-          tickUpper: -186000,
+          tickLower: -220000,
+          tickUpper: -176000,
           liquidityDelta: 400_000_000_000n,
           salt: pad("0x00", { size: 32 }),
         },
         "0x",
       ],
       value: parseEther("0.006"),
-      gas: 500_000n,
+      gas: 1_200_000n,
     });
-    await publicClient.waitForTransactionReceipt({ hash: liqHash });
+    const liqReceipt = await publicClient.waitForTransactionReceipt({ hash: liqHash });
+    if (liqReceipt.status !== "success") {
+      throw new Error(`modifyLiquidity reverted on-chain (tx: ${liqHash})`);
+    }
     console.log(`Seeded real Sepolia ETH/USDC liquidity (tx: ${liqHash})`);
   } else {
     console.warn(
