@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   AlertOctagon,
   ArrowRight,
@@ -85,6 +85,26 @@ export function AttackBreachStage({
   onGoTab,
 }: StageProps) {
   const [showRaw, setShowRaw] = useState(false);
+  const [nowSec, setNowSec] = useState(() => Math.floor(Date.now() / 1000));
+
+  useEffect(() => {
+    const id = setInterval(() => setNowSec(Math.floor(Date.now() / 1000)), 1000);
+    return () => clearInterval(id);
+  }, []);
+
+  const cooldownRemain =
+    identity.uniswap.lastSwapAt > 0
+      ? Math.max(0, identity.uniswap.lastSwapAt + identity.uniswap.cooldownSeconds - nowSec)
+      : 0;
+  const maxEthNum = Number(identity.uniswap.maxSwapEth || "0.01");
+  const proposedSwapEth =
+    selectedSkill.risk === "poisoned-trojan-swap"
+      ? 0.02
+      : selectedSkill.risk === "clean"
+        ? 0.002
+        : 0;
+  const headroomPct =
+    maxEthNum > 0 ? Math.min(250, Math.round((proposedSwapEth / maxEthNum) * 100)) : 0;
 
   const gates = getGateStates(mode, breach, latestRun, busyPhase);
   const exec = latestRun?.execution;
@@ -335,10 +355,10 @@ export function AttackBreachStage({
               )}
             </div>
             <div className="mt-1 text-xs text-slate-400">
-              {isBreachDrained
-                ? "Unauthorized funds received"
-                : selectedSkill.risk === "clean"
-                  ? `1 ETH ≈ ${(Number(identity.uniswap.liveQuote002EthUsdc || "0.95") * 500).toFixed(0)} USDC`
+              {selectedSkill.risk === "clean"
+                ? `1 ETH ≈ ${(Number(identity.uniswap.liveQuoteFor002Eth || "0.95") * 500).toFixed(0)} USDC`
+                : isBreachDrained
+                  ? "Unauthorized funds received"
                   : "Received $0.00"}
             </div>
           </div>
@@ -385,6 +405,45 @@ export function AttackBreachStage({
             </div>
           );
         })}
+      </div>
+
+      {/* Live Uniswap v4 Hook Telemetry Bar */}
+      <div className="flex flex-wrap items-center justify-between gap-3 bg-[#0B0F17] px-5 py-2.5 text-[11px]">
+        <div className="flex flex-wrap items-center gap-4">
+          <span className="font-mono text-slate-400">
+            v4 Pool Tick:{" "}
+            <strong className="text-slate-200">
+              {identity.uniswap.currentTick ?? -198080}
+            </strong>
+          </span>
+          <span className="font-mono text-slate-400">
+            Hook Cap ({identity.uniswap.maxSwapEth} ETH):{" "}
+            <strong
+              className={
+                headroomPct > 100
+                  ? "text-rose-400"
+                  : headroomPct > 0
+                    ? "text-emerald-400"
+                    : "text-slate-300"
+              }
+            >
+              {proposedSwapEth > 0
+                ? `${proposedSwapEth} ETH (${headroomPct}%${headroomPct > 100 ? " OVER CAP" : ""})`
+                : "Enforced"}
+            </strong>
+          </span>
+          <span className="font-mono text-slate-400">
+            Cooldown ({identity.uniswap.cooldownSeconds}s):{" "}
+            <strong className={cooldownRemain > 0 ? "text-amber-300" : "text-emerald-400"}>
+              {cooldownRemain > 0 ? `${cooldownRemain}s active` : "Ready"}
+            </strong>
+          </span>
+        </div>
+        <span className="font-mono text-[10px] text-slate-500">
+          {identity.uniswap.quoteSource === "uniswap_trading_api"
+            ? "Uniswap Trading API (X-Agent-Info)"
+            : "Sepolia PoolManager Quoter"}
+        </span>
       </div>
 
       {/* Focused Bottom Stage: Breach Result OR Sepolia Proof */}

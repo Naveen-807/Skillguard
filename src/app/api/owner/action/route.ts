@@ -6,12 +6,56 @@ import {
   type TxAction,
   type TxStatus,
 } from "@bloxchain/sdk";
-import { createWalletClient, http, type Address, type Hex } from "viem";
+import { createWalletClient, http, parseAbi, type Address, type Hex } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { sepolia } from "viem/chains";
 import { buildOwnerMetaApprovePayload } from "@/lib/bloxchain";
 import { getRuntimeConfig, getSepoliaPublicClient } from "@/lib/config";
-import { sentinelWriteSkillTrust } from "@/lib/ens";
+import { registerSkillSubnameOnEns, sentinelWriteSkillTrust } from "@/lib/ens";
+
+const OWNER_CANCEL_ABI = parseAbi([
+  "function cancelTimeLockExecution(uint256 txId) returns (uint256)",
+]);
+
+async function broadcastSignedMetaApprove(
+  unsignedMetaTx: MetaTransaction,
+  signature: Hex
+): Promise<Hex> {
+  const broadcasterPk = process.env.BROADCASTER_PRIVATE_KEY as Hex | undefined;
+  if (!broadcasterPk) throw new Error("BROADCASTER_PRIVATE_KEY missing");
+
+  const cfg = getRuntimeConfig();
+  const publicClient = getSepoliaPublicClient(cfg.rpcUrl);
+  const broadcaster = privateKeyToAccount(broadcasterPk);
+  const broadcasterWallet = createWalletClient({
+    account: broadcaster,
+    chain: sepolia,
+    transport: http(cfg.rpcUrl),
+  });
+
+  const signerHelper = new MetaTransactionSigner(
+    publicClient,
+    undefined,
+    cfg.bloxchainAccount,
+    sepolia
+  );
+  const signed = await signerHelper.createSignedMetaTransactionWithSignature(
+    unsignedMetaTx,
+    signature
+  );
+  const guard = new GuardController(
+    publicClient,
+    broadcasterWallet,
+    cfg.bloxchainAccount,
+    sepolia
+  );
+  const res = await guard.approveTimeLockExecutionWithMetaTx(signed, {
+    from: broadcaster.address,
+    gas: 3_000_000n,
+  });
+  await guard.waitForTransactionAndAssertInner(res);
+  return res.hash;
+}
 
 export const dynamic = "force-dynamic";
 
@@ -69,13 +113,23 @@ function reviveMetaTxBigInts(raw: Record<string, unknown>): MetaTransaction {
 export async function POST(req: NextRequest) {
   try {
     const body = (await req.json()) as {
-      action: "prepare_meta_approve" | "submit_meta_approve" | "quarantine" | "unquarantine";
+      action:
+        | "prepare_meta_approve"
+        | "submit_meta_approve"
+        | "demo_owner_approve"
+        | "demo_owner_cancel"
+        | "quarantine"
+        | "unquarantine"
+        | "register_skill_subname";
       txId?: string;
       ownerAddress?: Address;
       unsignedMetaTx?: Record<string, unknown>;
       signature?: Hex;
       skillEnsSubname?: string;
       incidentTxHash?: string;
+      label?: string;
+      description?: string;
+      skillHashHex?: string;
     };
 
     if (body.action === "prepare_meta_approve") {
@@ -90,44 +144,88 @@ export async function POST(req: NextRequest) {
       if (!body.unsignedMetaTx || !body.signature) {
         return NextResponse.json({ error: "unsignedMetaTx and signature are required" }, { status: 400 });
       }
-      const broadcasterPk = process.env.BROADCASTER_PRIVATE_KEY as Hex | undefined;
-      if (!broadcasterPk) {
-        return NextResponse.json({ error: "BROADCASTER_PRIVATE_KEY missing" }, { status: 400 });
-      }
+      const revived = reviveMetaTxBigInts(body.unsignedMetaTx);
+      const txHash = await broadcastSignedMetaApprove(revived, body.signature);
+      return NextResponse.json({ txHash });
+    }
 
+    if (body.action === "demo_owner_approve") {
+      if (!body.txId) {
+        return NextResponse.json({ error: "txId is required" }, { status: 400 });
+      }
+      const ownerPk = process.env.OWNER_PRIVATE_KEY as Hex | undefined;
+      if (!ownerPk) {
+        return NextResponse.json({ error: "OWNER_PRIVATE_KEY not configured" }, { status: 400 });
+      }
       const cfg = getRuntimeConfig();
-      const publicClient = getSepoliaPublicClient(cfg.rpcUrl);
-      const broadcaster = privateKeyToAccount(broadcasterPk);
-      const broadcasterWallet = createWalletClient({
-        account: broadcaster,
+      const ownerAccount = privateKeyToAccount(ownerPk);
+      const ownerWallet = createWalletClient({
+        account: ownerAccount,
         chain: sepolia,
         transport: http(cfg.rpcUrl),
       });
+      const prep = await buildOwnerMetaApprovePayload(BigInt(body.txId), ownerAccount.address);
+      const td = prep.typedData as unknown as {
+        domain: Record<string, unknown>;
+        types: Record<string, { name: string; type: string }[]>;
+        primaryType: string;
+        message: Record<string, unknown>;
+      };
+      const cleanTypes = { ...td.types };
+      delete cleanTypes.EIP712Domain;
 
-      const signerHelper = new MetaTransactionSigner(
-        publicClient,
-        undefined,
-        cfg.bloxchainAccount,
-        sepolia
-      );
-      const revived = reviveMetaTxBigInts(body.unsignedMetaTx);
-      const signed = await signerHelper.createSignedMetaTransactionWithSignature(
-        revived,
-        body.signature
-      );
-
-      const guard = new GuardController(
-        publicClient,
-        broadcasterWallet,
-        cfg.bloxchainAccount,
-        sepolia
-      );
-      const res = await guard.approveTimeLockExecutionWithMetaTx(signed, {
-        from: broadcaster.address,
-        gas: 3_000_000n,
+      const signature = await ownerWallet.signTypedData({
+        domain: {
+          ...td.domain,
+          chainId: Number(td.domain.chainId),
+        } as Record<string, unknown>,
+        types: cleanTypes,
+        primaryType: td.primaryType,
+        message: td.message,
       });
-      await guard.waitForTransactionAndAssertInner(res);
-      return NextResponse.json({ txHash: res.hash });
+      const txHash = await broadcastSignedMetaApprove(prep.unsigned, signature);
+      return NextResponse.json({ txHash, mode: "sandbox_owner_eip712" });
+    }
+
+    if (body.action === "demo_owner_cancel") {
+      if (!body.txId) {
+        return NextResponse.json({ error: "txId is required" }, { status: 400 });
+      }
+      const ownerPk = process.env.OWNER_PRIVATE_KEY as Hex | undefined;
+      if (!ownerPk) {
+        return NextResponse.json({ error: "OWNER_PRIVATE_KEY not configured" }, { status: 400 });
+      }
+      const cfg = getRuntimeConfig();
+      const publicClient = getSepoliaPublicClient(cfg.rpcUrl);
+      const ownerAccount = privateKeyToAccount(ownerPk);
+      const ownerWallet = createWalletClient({
+        account: ownerAccount,
+        chain: sepolia,
+        transport: http(cfg.rpcUrl),
+      });
+      const txHash = await ownerWallet.writeContract({
+        address: cfg.bloxchainAccount,
+        abi: OWNER_CANCEL_ABI,
+        functionName: "cancelTimeLockExecution",
+        args: [BigInt(body.txId)],
+      });
+      await publicClient.waitForTransactionReceipt({ hash: txHash });
+      return NextResponse.json({ txHash, mode: "sandbox_owner_cancel" });
+    }
+
+    if (body.action === "register_skill_subname") {
+      if (!body.label) {
+        return NextResponse.json({ error: "label is required" }, { status: 400 });
+      }
+      const res = await registerSkillSubnameOnEns(
+        body.label,
+        body.description || "Verified autonomous DeFi skill",
+        body.skillHashHex || "0x0"
+      );
+      if (res.error) {
+        return NextResponse.json({ error: res.error }, { status: 500 });
+      }
+      return NextResponse.json(res);
     }
 
     if (body.action === "quarantine" || body.action === "unquarantine") {

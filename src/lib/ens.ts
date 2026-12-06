@@ -1,7 +1,7 @@
 import { getRecords, getResolver } from "@ensdomains/ensjs/public";
 import { computeResolverResource, hasRoles } from "@ensdomains/ensjs/public/v2";
-import { dnsEncodeName } from "@ensdomains/ensjs/utils/v2";
-import { setRecords } from "@ensdomains/ensjs/wallet/v2";
+import { dnsEncodeName, encodeRoleBitmap, registryRoles } from "@ensdomains/ensjs/utils/v2";
+import { createSubname, setRecords } from "@ensdomains/ensjs/wallet/v2";
 import {
   createWalletClient,
   decodeAbiParameters,
@@ -337,6 +337,89 @@ export async function sentinelWriteSkillTrust(
     return {
       txHash: null,
       error: err instanceof Error ? err.message : "Failed to update ENSv2 skill-trust record",
+    };
+  }
+}
+
+/**
+ * Registers and verifies a brand-new skill subname under `skills.<ensDomain>` on Sepolia ENSv2
+ * with `skill-trust = VERIFIED`, `agent-context`, and `skill-hash`.
+ */
+export async function registerSkillSubnameOnEns(
+  rawLabel: string,
+  description: string,
+  skillHashHex: string
+): Promise<{
+  ensSubname: string;
+  createTxHash: Hex | null;
+  recordsTxHash: Hex | null;
+  error: string | null;
+}> {
+  const cleanLabel = rawLabel
+    .toLowerCase()
+    .replace(/[^a-z0-9-]/g, "-")
+    .replace(/-+/g, "-")
+    .replace(/^-|-$/g, "")
+    .slice(0, 32);
+
+  const cfg = getRuntimeConfig();
+  const ensSubname = `${cleanLabel}.skills.${cfg.ensDomain}`;
+  const ownerPk = process.env.OWNER_PRIVATE_KEY as Hex | undefined;
+
+  if (!cleanLabel) {
+    return { ensSubname, createTxHash: null, recordsTxHash: null, error: "Invalid subname label" };
+  }
+  if (!ownerPk || cfg.ensSkillsRegistry === zeroAddress || cfg.ensPermissionedResolver === zeroAddress) {
+    return {
+      ensSubname,
+      createTxHash: null,
+      recordsTxHash: null,
+      error: "Owner key or ENSv2 SkillsRegistry not configured",
+    };
+  }
+
+  try {
+    const ensSepolia = addEnsContracts(sepolia);
+    const ownerAccount = privateKeyToAccount(ownerPk);
+    const ownerWallet = createWalletClient({
+      account: ownerAccount,
+      chain: ensSepolia,
+      transport: http(cfg.rpcUrl),
+    });
+    const publicClient = getSepoliaPublicClient(cfg.rpcUrl);
+    const roleBitmap = encodeRoleBitmap(
+      Object.keys(registryRoles) as (keyof typeof registryRoles)[]
+    );
+
+    const createTxHash = await createSubname(ownerWallet, {
+      registryAddress: cfg.ensSkillsRegistry,
+      label: cleanLabel,
+      owner: ownerAccount.address,
+      subregistryAddress: zeroAddress,
+      resolverAddress: cfg.ensPermissionedResolver,
+      roleBitmap,
+    });
+    await publicClient.waitForTransactionReceipt({ hash: createTxHash });
+
+    const recordsTxHash = await setRecords(ownerWallet, {
+      name: ensSubname,
+      resolverAddress: cfg.ensPermissionedResolver,
+      texts: [
+        { key: "skill-trust", value: "VERIFIED" },
+        { key: "last-incident-tx", value: "none" },
+        { key: "skill-hash", value: skillHashHex || "0x0" },
+        { key: "agent-context", value: description || `Verified SkillGuard subname ${ensSubname}` },
+      ],
+    });
+    await publicClient.waitForTransactionReceipt({ hash: recordsTxHash });
+
+    return { ensSubname, createTxHash, recordsTxHash, error: null };
+  } catch (err) {
+    return {
+      ensSubname,
+      createTxHash: null,
+      recordsTxHash: null,
+      error: err instanceof Error ? err.message : "Failed to register ENSv2 subname",
     };
   }
 }

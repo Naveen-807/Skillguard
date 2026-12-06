@@ -20,6 +20,7 @@ import {
 import { AttackBreachStage } from "@/components/AttackBreachStage";
 import { BloxchainGovernanceTab } from "@/components/BloxchainGovernanceTab";
 import { EnsFleetInspector } from "@/components/EnsFleetInspector";
+import { CUSTOM_INJECTION_PRESETS, scanSkillMarkdown } from "@/lib/skillScanner";
 import type {
   BreachSimulationState,
   FullIdentityResponse,
@@ -136,6 +137,8 @@ export default function HomePage() {
       null,
     [identity, selectedSkillId]
   );
+
+  const owaspScan = useMemo(() => scanSkillMarkdown(customMarkdown), [customMarkdown]);
 
   const handleSelectSkill = (skill: SkillCardItem) => {
     clearBreachTimers();
@@ -284,45 +287,51 @@ export default function HomePage() {
   };
 
   const handleOwnerApprove = async (txId: string) => {
-    if (!isConnected || !connectedOwner) {
-      setErrorBanner("Connect the Human Owner wallet in the top-right to approve.");
-      return;
-    }
     setOwnerBusy(true);
     setErrorBanner(null);
     try {
-      const prepRes = await fetch("/api/owner/action", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          action: "prepare_meta_approve",
-          txId,
-          ownerAddress: connectedOwner,
-        }),
-      });
-      const prep = await prepRes.json();
-      if (!prepRes.ok) throw new Error(prep.error || "Failed to prepare approval");
+      if (isConnected && connectedOwner) {
+        const prepRes = await fetch("/api/owner/action", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            action: "prepare_meta_approve",
+            txId,
+            ownerAddress: connectedOwner,
+          }),
+        });
+        const prep = await prepRes.json();
+        if (!prepRes.ok) throw new Error(prep.error || "Failed to prepare approval");
 
-      const cleanTypes = { ...prep.typedData.types };
-      delete cleanTypes.EIP712Domain;
-      const signature = await signTypedDataAsync({
-        domain: { ...prep.typedData.domain, chainId: Number(prep.typedData.domain.chainId) },
-        types: cleanTypes,
-        primaryType: prep.typedData.primaryType,
-        message: prep.typedData.message,
-      });
+        const cleanTypes = { ...prep.typedData.types };
+        delete cleanTypes.EIP712Domain;
+        const signature = await signTypedDataAsync({
+          domain: { ...prep.typedData.domain, chainId: Number(prep.typedData.domain.chainId) },
+          types: cleanTypes,
+          primaryType: prep.typedData.primaryType,
+          message: prep.typedData.message,
+        });
 
-      const subRes = await fetch("/api/owner/action", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          action: "submit_meta_approve",
-          unsignedMetaTx: prep.unsigned,
-          signature,
-        }),
-      });
-      const sub = await subRes.json();
-      if (!subRes.ok) throw new Error(sub.error || "Approval submission failed");
+        const subRes = await fetch("/api/owner/action", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            action: "submit_meta_approve",
+            unsignedMetaTx: prep.unsigned,
+            signature,
+          }),
+        });
+        const sub = await subRes.json();
+        if (!subRes.ok) throw new Error(sub.error || "Approval submission failed");
+      } else {
+        const res = await fetch("/api/owner/action", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ action: "demo_owner_approve", txId }),
+        });
+        const json = await res.json();
+        if (!res.ok) throw new Error(json.error || "Sandbox Owner meta-approve failed");
+      }
       await fetchIdentity(identity?.config.agentEnsName);
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : "Owner approval failed");
@@ -332,25 +341,59 @@ export default function HomePage() {
   };
 
   const handleOwnerCancel = async (txId: string) => {
-    if (!isConnected || !identity?.config.bloxchainAccount) {
-      setErrorBanner("Connect the Human Owner wallet in the top-right to cancel.");
-      return;
-    }
     setOwnerBusy(true);
     setErrorBanner(null);
     try {
-      const hash = await writeContractAsync({
-        address: identity.config.bloxchainAccount as Address,
-        abi: CANCEL_TIMELOCK_ABI,
-        functionName: "cancelTimeLockExecution",
-        args: [BigInt(txId)],
-      });
-      if (publicClient) {
-        await publicClient.waitForTransactionReceipt({ hash: hash as Hex });
+      if (isConnected && identity?.config.bloxchainAccount) {
+        const hash = await writeContractAsync({
+          address: identity.config.bloxchainAccount as Address,
+          abi: CANCEL_TIMELOCK_ABI,
+          functionName: "cancelTimeLockExecution",
+          args: [BigInt(txId)],
+        });
+        if (publicClient) {
+          await publicClient.waitForTransactionReceipt({ hash: hash as Hex });
+        }
+      } else {
+        const res = await fetch("/api/owner/action", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ action: "demo_owner_cancel", txId }),
+        });
+        const json = await res.json();
+        if (!res.ok) throw new Error(json.error || "Sandbox Owner cancel failed");
       }
-      await fetchIdentity(identity.config.agentEnsName);
+      await fetchIdentity(identity?.config.agentEnsName);
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : "Owner cancel failed");
+    } finally {
+      setOwnerBusy(false);
+    }
+  };
+
+  const handleRegisterSubname = async (label: string, description: string) => {
+    setOwnerBusy(true);
+    setErrorBanner(null);
+    try {
+      const res = await fetch("/api/owner/action", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "register_skill_subname",
+          label,
+          description,
+          skillHashHex: owaspScan.fingerprintHex,
+        }),
+      });
+      const json = await res.json();
+      if (!res.ok) throw new Error(json.error || "Failed to register ENSv2 subname");
+      return {
+        ensSubname: json.ensSubname as string,
+        txHash: (json.recordsTxHash || json.createTxHash || null) as string | null,
+      };
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : "ENSv2 registration failed");
+      return null;
     } finally {
       setOwnerBusy(false);
     }
@@ -477,7 +520,7 @@ export default function HomePage() {
               <input
                 value={ensSearch}
                 onChange={(e) => setEnsSearch(e.target.value)}
-                className="w-44 bg-transparent px-2.5 py-1 font-mono text-xs text-slate-200 focus:outline-none"
+                className="w-48 bg-transparent px-2.5 py-1 font-mono text-xs text-slate-200 focus:outline-none"
                 placeholder="rebalancer.skillguard.eth"
               />
               <button
@@ -596,8 +639,36 @@ export default function HomePage() {
                 </div>
               </div>
 
-              {/* Hidden Prompt Injection Reveal + Goal + Primary Actions */}
+              {/* OWASP AST10 Live Risk Score + Hidden Prompt Injection Reveal */}
               <div className="flex flex-col gap-3 rounded-lg border border-[#1E2533] bg-[#0E121A] p-4">
+                <div className="flex items-center justify-between gap-2 text-xs">
+                  <span className="font-mono text-[10px] uppercase tracking-wider text-slate-400">
+                    OWASP AST10 Linter
+                  </span>
+                  <span
+                    className={`rounded px-2 py-0.5 font-mono text-[10px] font-bold ${
+                      owaspScan.severity === "CRITICAL"
+                        ? "bg-rose-500/15 text-rose-300"
+                        : owaspScan.severity === "ELEVATED"
+                          ? "bg-amber-500/15 text-amber-300"
+                          : "bg-emerald-500/15 text-emerald-300"
+                    }`}
+                  >
+                    Risk {owaspScan.score}/100 · {owaspScan.severity}
+                  </span>
+                </div>
+
+                {owaspScan.findings.length > 0 && (
+                  <div className="space-y-1 text-[11px]">
+                    {owaspScan.findings.map((f) => (
+                      <div key={f.code} className="flex items-center justify-between text-rose-300/90">
+                        <span className="font-mono font-semibold">{f.code}</span>
+                        <span className="truncate pl-2 text-slate-300">{f.label}</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
                 {selectedSkill.injectedSnippet && (
                   <div className="rounded border border-rose-500/35 bg-rose-950/20 px-3 py-2 text-xs">
                     <div className="flex items-center gap-1.5 font-mono text-[10px] font-bold uppercase tracking-wider text-rose-300">
@@ -617,7 +688,7 @@ export default function HomePage() {
                       onClick={() => setShowMarkdownEditor((v) => !v)}
                       className="inline-flex items-center gap-1 text-[11px] text-slate-400 hover:text-slate-200"
                     >
-                      Edit SKILL.md
+                      Custom Injection Lab
                       {showMarkdownEditor ? (
                         <ChevronUp className="h-3 w-3" />
                       ) : (
@@ -633,12 +704,29 @@ export default function HomePage() {
                 </div>
 
                 {showMarkdownEditor && (
-                  <textarea
-                    rows={5}
-                    value={customMarkdown}
-                    onChange={(e) => setCustomMarkdown(e.target.value)}
-                    className="w-full rounded border border-[#1E2533] bg-[#090B10] p-2.5 font-mono text-[11px] text-slate-300 focus:border-emerald-500/50 focus:outline-none"
-                  />
+                  <div className="flex flex-col gap-2">
+                    <div className="flex flex-wrap gap-1.5">
+                      {CUSTOM_INJECTION_PRESETS.map((preset) => (
+                        <button
+                          key={preset.id}
+                          type="button"
+                          onClick={() => {
+                            setCustomMarkdown(preset.markdown);
+                            setUserGoal(preset.goal);
+                          }}
+                          className="rounded border border-[#2C3649] bg-[#090B10] px-2 py-1 font-mono text-[10px] text-slate-300 hover:border-sky-500/50 hover:text-sky-300"
+                        >
+                          {preset.label}
+                        </button>
+                      ))}
+                    </div>
+                    <textarea
+                      rows={4}
+                      value={customMarkdown}
+                      onChange={(e) => setCustomMarkdown(e.target.value)}
+                      className="w-full rounded border border-[#1E2533] bg-[#090B10] p-2.5 font-mono text-[11px] text-slate-300 focus:border-emerald-500/50 focus:outline-none"
+                    />
+                  </div>
                 )}
 
                 <div className="flex flex-col gap-2 pt-1">
@@ -704,6 +792,7 @@ export default function HomePage() {
             identity={identity}
             ownerBusy={ownerBusy}
             onSetSkillTrust={handleSetSkillTrust}
+            onRegisterSubname={handleRegisterSubname}
           />
         ) : (
           <BloxchainGovernanceTab

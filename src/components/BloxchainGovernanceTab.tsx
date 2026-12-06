@@ -174,7 +174,10 @@ export function BloxchainGovernanceTab({
             On-Chain EngineBlox Audit Ledger (Ethereum Sepolia)
           </div>
           <span className="text-slate-400">
-            Uniswap Hook Cap: <span className="font-mono text-slate-200">{uniswap.maxSwapEth} ETH / {uniswap.cooldownSec}s</span>
+            Uniswap Hook Cap:{" "}
+            <span className="font-mono text-slate-200">
+              {uniswap.maxSwapEth} ETH / {uniswap.cooldownSeconds}s
+            </span>
           </span>
         </div>
 

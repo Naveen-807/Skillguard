@@ -72,6 +72,7 @@ export async function GET(req: NextRequest) {
         safeSwapAdapter: cfg.safeSwapAdapter,
         agentGuardHook: cfg.agentGuardHook,
         ensUserRegistry: cfg.ensUserRegistry,
+        ensSkillsRegistry: cfg.ensSkillsRegistry,
         ensPermissionedResolver: cfg.ensPermissionedResolver,
         poolFee: cfg.poolFee,
         poolTickSpacing: cfg.poolTickSpacing,

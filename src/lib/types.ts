@@ -29,6 +29,7 @@ export interface FullIdentityResponse {
     safeSwapAdapter: string;
     agentGuardHook: string;
     ensUserRegistry: string;
+    ensSkillsRegistry: string;
     ensPermissionedResolver: string;
     poolFee: number;
     poolTickSpacing: number;
@@ -53,13 +54,18 @@ export interface FullIdentityResponse {
     ledger: BloxchainLedgerRecord[];
   };
   uniswap: {
-    poolManager: string;
+    hookAddress: string;
+    adapterAddress: string;
+    poolInitialized: boolean;
+    sqrtPriceX96: string;
+    currentTick: number | null;
     maxSwapWei: string;
     maxSwapEth: string;
-    cooldownSec: number;
-    liveQuote002EthUsdc: string | null;
-    poolId: string | null;
-    swapCapEnforced: boolean;
+    cooldownSeconds: number;
+    enforced: boolean;
+    lastSwapAt: number;
+    liveQuoteFor002Eth: string;
+    quoteSource: "uniswap_trading_api" | "sepolia_v4_quoter" | "sepolia_hook_adapter" | "unavailable";
   };
   balances: {
     vault: WalletBalanceView;

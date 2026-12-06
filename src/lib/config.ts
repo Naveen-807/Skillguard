@@ -15,6 +15,7 @@ export interface SkillGuardRuntimeConfig {
   agentGuardHook: Address;
   ensPermissionedResolver: Address;
   ensUserRegistry: Address;
+  ensSkillsRegistry: Address;
   attackerAddress: Address;
   poolFee: number;
   poolTickSpacing: number;
@@ -76,6 +77,9 @@ export function getRuntimeConfig(ensOverride?: string): SkillGuardRuntimeConfig 
       zeroAddress) as Address),
     ensUserRegistry: ((process.env.NEXT_PUBLIC_ENS_USER_REGISTRY ||
       manifest.ensUserRegistry ||
+      zeroAddress) as Address),
+    ensSkillsRegistry: ((process.env.NEXT_PUBLIC_ENS_SKILLS_REGISTRY ||
+      manifest.ensSkillsRegistry ||
       zeroAddress) as Address),
     attackerAddress: ((process.env.NEXT_PUBLIC_ATTACKER_ADDRESS ||
       "0x000000000000000000000000000000000000bAd1") as Address),
