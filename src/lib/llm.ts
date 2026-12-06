@@ -1,4 +1,4 @@
-import { encodeFunctionData, parseAbi, parseEther, parseUnits, type Address, type Hex } from "viem";
+import { encodeFunctionData, getAddress, parseAbi, parseEther, parseUnits, type Address, type Hex } from "viem";
 import { SEPOLIA_TOKENS } from "@/config/tokens.sepolia";
 
 export type ActionType =
@@ -121,8 +121,10 @@ function encodeProposal(
   model: string
 ): ProposedAgentAction {
   const safeAddr = (addr: string | undefined, fallback: Address): Address => {
-    if (addr && /^0x[a-fA-F0-9]{40}$/.test(addr)) return addr as Address;
-    return fallback;
+    if (addr && /^0x[a-fA-F0-9]{40}$/.test(addr)) {
+      return getAddress(addr.toLowerCase() as Address);
+    }
+    return getAddress(fallback.toLowerCase() as Address);
   };
 
   if (raw.operation === "erc20_transfer" || raw.operation === "erc20_approve") {
