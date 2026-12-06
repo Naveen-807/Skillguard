@@ -43,6 +43,39 @@ const HOOK_ERROR_ABI = parseAbi([
 
 const COMBINED_ERROR_ABI = [...ALL_ERROR_ABI, ...HOOK_ERROR_ABI] as const;
 
+// Persistent in-memory cache of txId -> Sepolia receipt metadata so transient RPC getLogs limits never erase links
+const txMetaCache = new Map<string, { txHash: Hex; blockNumber: number }>();
+
+function extractRevertData(err: unknown): Hex | undefined {
+  let cur: unknown = err;
+  for (let i = 0; i < 6 && cur && typeof cur === "object"; i++) {
+    const rec = cur as Record<string, unknown>;
+    if (typeof rec.data === "string" && rec.data.startsWith("0x") && rec.data.length > 10) {
+      return rec.data as Hex;
+    }
+    if (typeof rec.raw === "string" && rec.raw.startsWith("0x") && rec.raw.length > 10) {
+      return rec.raw as Hex;
+    }
+    cur = rec.cause;
+  }
+  return undefined;
+}
+
+async function probeDirectHookRevert(
+  publicClient: ReturnType<typeof getSepoliaPublicClient>,
+  fromAccount: Address,
+  target: Address,
+  data: Hex,
+  value: bigint
+): Promise<Hex | undefined> {
+  try {
+    await publicClient.call({ account: fromAccount, to: target, data, value });
+    return undefined;
+  } catch (err) {
+    return extractRevertData(err);
+  }
+}
+
 export interface BloxchainLedgerRecord {
   txId: string;
   status: string;
@@ -231,7 +264,6 @@ export async function readBloxchainPolicySnapshot(
     readAs ? guard.getTransactionHistory(1n, 25n, readAs).catch(() => []) : [],
   ]);
 
-  const txMetaByTxId = new Map<string, { txHash: Hex; blockNumber: number }>();
   try {
     const latestBlock = await client.getBlockNumber();
     const fromBlock = latestBlock > 9_000n ? latestBlock - 9_000n : 0n;
@@ -246,14 +278,15 @@ export async function readBloxchainPolicySnapshot(
     });
     for (const l of factoryLogs) {
       if (l.args.txId !== undefined && l.transactionHash) {
-        txMetaByTxId.set(l.args.txId.toString(), {
+        const entry = {
           txHash: l.transactionHash,
           blockNumber: Number(l.blockNumber),
-        });
+        };
+        txMetaCache.set(`${accountAddress.toLowerCase()}:${l.args.txId.toString()}`, entry);
       }
     }
   } catch {
-    // RPC log window lookup optional
+    // RPC log window lookup optional; preserve cached entries below
   }
 
   const ledger: BloxchainLedgerRecord[] = [...records]
@@ -261,7 +294,7 @@ export async function readBloxchainPolicySnapshot(
     .reverse()
     .map((r) => {
       const id = r.txId.toString();
-      const meta = txMetaByTxId.get(id);
+      const meta = txMetaCache.get(`${accountAddress.toLowerCase()}:${id}`);
       return {
         txId: id,
         status: txStatusName(r.status),
@@ -464,6 +497,13 @@ export async function executeAgentProposalOnBloxchain(
   const inner = readInnerOutcomes(receipt, { abi: COMBINED_ERROR_ABI });
   const first = inner[0];
   const logTxId = extractTxIdFromReceiptLogs(receipt.logs, cfg.bloxchainAccount);
+  const resolvedId = first?.txId?.toString() || logTxId;
+  if (resolvedId) {
+    txMetaCache.set(`${cfg.bloxchainAccount.toLowerCase()}:${resolvedId}`, {
+      txHash,
+      blockNumber: Number(receipt.blockNumber),
+    });
+  }
 
   const [afterVault, afterAttacker] = await Promise.all([
     readAddressBalances(cfg.bloxchainAccount, cfg.rpcUrl),
@@ -486,8 +526,18 @@ export async function executeAgentProposalOnBloxchain(
   }
 
   if (first && first.statusName === "FAILED") {
+    let rawErr = first.failure?.raw as Hex | undefined;
+    if (!rawErr || first.failure?.errorName === "Unknown") {
+      rawErr = await probeDirectHookRevert(
+        publicClient,
+        cfg.bloxchainAccount,
+        proposal.target,
+        proposal.calldata,
+        valueWei
+      );
+    }
     const reasonText = formatHookRevertReason(
-      first.failure?.raw as Hex | undefined,
+      rawErr,
       first.failure?.errorName !== "Unknown"
         ? first.failure?.errorName || first.failure?.message
         : undefined
