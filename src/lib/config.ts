@@ -83,8 +83,12 @@ export function getRuntimeConfig(ensOverride?: string): SkillGuardRuntimeConfig 
       zeroAddress) as Address),
     attackerAddress: ((process.env.NEXT_PUBLIC_ATTACKER_ADDRESS ||
       "0x000000000000000000000000000000000000bAd1") as Address),
-    poolFee: poolKey.fee ?? 3000,
-    poolTickSpacing: poolKey.tickSpacing ?? 60,
+    poolFee: process.env.NEXT_PUBLIC_POOL_FEE
+      ? Number(process.env.NEXT_PUBLIC_POOL_FEE)
+      : (poolKey.fee ?? 500),
+    poolTickSpacing: process.env.NEXT_PUBLIC_POOL_TICK_SPACING
+      ? Number(process.env.NEXT_PUBLIC_POOL_TICK_SPACING)
+      : (poolKey.tickSpacing ?? 10),
   };
 }
 

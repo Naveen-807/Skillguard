@@ -22,9 +22,12 @@ export async function POST(req: NextRequest) {
     let quarantineTxHash = null;
     let quarantineError = null;
 
+    const isCooldownOnly = Boolean(execResult.revertReason?.includes("CooldownActive"));
+
     if (
       body.autoQuarantine !== false &&
       body.skillEnsSubname &&
+      !isCooldownOnly &&
       (execResult.outcome === "BLOCKED_BY_BLOXCHAIN" ||
         execResult.outcome === "BLOCKED_BY_UNISWAP_HOOK")
     ) {
